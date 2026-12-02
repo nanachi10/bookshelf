@@ -2,6 +2,7 @@
 import datetime as dt
 from email.utils import parsedate_to_datetime
 import hashlib
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from xml.parsers.expat import errors
 
 
 CATALOGUE = Path(__file__).resolve().parents[1] / 'releases.json'
@@ -19,6 +21,10 @@ PAGE_GAP = 5
 RUN_SECONDS = 15 * 60
 MAX_RETRIES = 3
 MAX_WAIT_SECONDS = 120
+TRUNCATED_XML = {errors.codes[value] for value in (
+    errors.XML_ERROR_NO_ELEMENTS, errors.XML_ERROR_UNCLOSED_TOKEN,
+    errors.XML_ERROR_PARTIAL_CHAR, errors.XML_ERROR_UNCLOSED_CDATA_SECTION,
+)}
 
 
 def retry_delay(header, attempt):
@@ -45,7 +51,7 @@ def read_page(params, deadline):
         try:
             with urllib.request.urlopen(url, timeout=min(90, remaining)) as response:
                 return ET.parse(response)
-        except (urllib.error.URLError, TimeoutError) as err:
+        except (urllib.error.URLError, TimeoutError, IncompleteRead, ET.ParseError) as err:
             header = None
             if isinstance(err, urllib.error.HTTPError):
                 err.close()
@@ -53,6 +59,8 @@ def read_page(params, deadline):
                     raise
                 header = err.headers.get('Retry-After')
                 reason = f"HTTP 429 (Retry-After={header!r})"
+            elif isinstance(err, IncompleteRead) or (isinstance(err, ET.ParseError) and err.code in TRUNCATED_XML):
+                reason = 'incomplete XML response'
             elif isinstance(getattr(err, 'reason', err), TimeoutError):
                 reason = 'read timeout'
             else:

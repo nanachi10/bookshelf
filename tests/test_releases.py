@@ -174,6 +174,12 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(self.requests[3]["from"], ["2026-11-15"])
         self.assertEqual(self.catalogue()["rows"], [])
 
+    def test_truncated_xml_response_retries_without_admitting_partial_records(self):
+        cut = page("途中の応答").split("</BibResource>")[0] + "<bro"
+        self.collect(page("前のページ", "next"), cut, page("取り直した本"), EMPTY)
+        self.assertEqual(self.requests[1], self.requests[2])
+        self.assertEqual(self.catalogue()["rows"][0][1], "取り直した本")
+
     def test_read_timeout_retries_the_same_page(self):
         self.collect(page("途中", "next"), TimeoutError("read timed out"), page("確定"), EMPTY)
         self.assertEqual(self.requests[1], self.requests[2])
