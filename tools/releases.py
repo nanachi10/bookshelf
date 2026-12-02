@@ -122,8 +122,15 @@ def load_progress(checkpoint, base):
         return {}
 
 
+def save_progress(checkpoint, base, day, token=None, rows=(), retry_at=0):
+    save_json(checkpoint, dict(base=base, day=str(day), next=token,
+                               rows=sorted(rows), retry_at=retry_at))
+
+
 def collect_day(day, checkpoint, base_hash, deadline, saved):
     # Stage confirmed pages here, then publish the complete UTC day in one write.
+    if not saved:
+        save_progress(checkpoint, base_hash, day)
     token = saved.get('next')
     pending = {row[0]: row for row in saved.get('rows', [])}
     resumed = bool(token)
@@ -140,9 +147,8 @@ def collect_day(day, checkpoint, base_hash, deadline, saved):
             if err.code == 429 and err.headers.get('Retry-After'):
                 wait = retry_delay(err.headers['Retry-After'], 0)
                 if wait > 0:
-                    save_json(checkpoint, dict(base=base_hash, day=str(day), next=token,
-                                               rows=sorted(pending.values()),
-                                               retry_at=dt.datetime.now(dt.timezone.utc).timestamp() + wait))
+                    retry_at = dt.datetime.now(dt.timezone.utc).timestamp() + wait
+                    save_progress(checkpoint, base_hash, day, token, pending.values(), retry_at)
             raise
         err = doc.find('{*}error')
         if err is not None:
@@ -150,7 +156,7 @@ def collect_day(day, checkpoint, base_hash, deadline, saved):
                 return pending
             if err.get('code') == 'badResumptionToken' and resumed:
                 print(f'Expired continuation for {day}; restarting the day.', flush=True)
-                checkpoint.unlink(missing_ok=True)
+                save_progress(checkpoint, base_hash, day)
                 token, resumed = None, False
                 pending.clear()
                 seen.clear()
@@ -164,11 +170,10 @@ def collect_day(day, checkpoint, base_hash, deadline, saved):
         if not token:
             return pending
         if token in seen:
-            checkpoint.unlink(missing_ok=True)
+            save_progress(checkpoint, base_hash, day)
             raise ValueError('repeated resumption token')
         seen.add(token)
-        save_json(checkpoint, dict(base=base_hash, day=str(day), next=token,
-                                   rows=sorted(pending.values())))
+        save_progress(checkpoint, base_hash, day, token, pending.values())
         time.sleep(PAGE_GAP)
 
 
@@ -176,20 +181,21 @@ def collect(dest):
     old = json.loads(dest.read_text('utf8')) if dest.exists() else {}
     rows = {r[0]: r for r in old.get('rows', [])}
     yesterday = dt.datetime.now(dt.timezone.utc).date() - DAY
-    if 'through' in old:
-        through = dt.date.fromisoformat(old['through'])
-        # In normal operation recheck yesterday's predecessor. When behind,
-        # spend the request budget on the oldest day still missing.
-        first = through + DAY if through < yesterday - DAY else through
-    else:
-        first = yesterday - 6 * DAY
-    last = min(yesterday, first + DAY)
     checkpoint = dest.parent / '.ndl-release-progress.json'
     deadline = time.monotonic() + RUN_SECONDS
     base = file_hash(dest)
     saved = load_progress(checkpoint, base)
     if saved.get('retry_at', 0) > dt.datetime.now(dt.timezone.utc).timestamp():
         raise RuntimeError('NDL Retry-After is still in effect; deferring collection')
+    if 'through' in old:
+        through = dt.date.fromisoformat(old['through'])
+        # When behind, spend the budget on the first unharvested day.
+        first = through + DAY if through < yesterday - DAY else through
+    else:
+        first = yesterday - 6 * DAY
+        if saved:
+            first = min(first, dt.date.fromisoformat(saved['day']))
+    last = min(yesterday, first + DAY)
     day = first
     if saved:
         resumed_day = dt.date.fromisoformat(saved['day'])

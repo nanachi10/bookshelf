@@ -46,6 +46,7 @@ class CollectorTest(unittest.TestCase):
         self.dest = root / "releases.json"
         self.dest.write_text('{"through":"2026-11-14","rows":[] }\n', encoding="utf8")
         self.state = root / ".ndl-release-progress.json"
+        self.utc_day = 2
         self.requests = []
         self.waits = []
 
@@ -59,10 +60,11 @@ class CollectorTest(unittest.TestCase):
                 raise value
             return io.BytesIO(value.encode())
 
+        utc_day = self.utc_day
         class Clock(dt.datetime):
             @classmethod
             def now(cls, tz=None):
-                return cls(2026, 12, 2, tzinfo=tz)
+                return cls(2026, 12, utc_day, tzinfo=tz)
 
         with patch("urllib.request.urlopen", open_page), patch("time.sleep", self.waits.append), patch("datetime.datetime", Clock):
             runpy.run_path(str(self.script), run_name="__main__")
@@ -149,6 +151,29 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(self.requests[1]["resumptionToken"], ["unfinished"])
         self.assertEqual(self.catalogue()["rows"][0][1], "完了")
 
+    def test_interrupted_new_catalogue_remembers_first_date_across_midnight(self):
+        self.dest.unlink()
+        with self.assertRaises(HTTPError):
+            self.collect(http_error(500))
+        self.utc_day = 3
+        self.collect(EMPTY, EMPTY)
+        self.assertEqual(self.requests[0]["from"], ["2026-11-25"])
+        self.assertEqual(self.requests[1]["from"], self.requests[0]["from"])
+        self.assertEqual(self.catalogue()["through"], "2026-11-26")
+
+    def test_repeated_restored_token_leaves_reset_marker_for_next_runner(self):
+        with self.assertRaises(HTTPError):
+            self.collect(page("候補", "bad"), http_error(500))
+        with self.assertRaises(ValueError):
+            self.collect(page("候補", "bad"))
+        archive = self.state.read_bytes()
+        self.assertIsNone(json.loads(archive)["next"])
+        self.state.unlink()
+        self.state.write_bytes(archive)
+        self.collect(EMPTY, EMPTY)
+        self.assertEqual(self.requests[3]["from"], ["2026-11-15"])
+        self.assertEqual(self.catalogue()["rows"], [])
+
     def test_read_timeout_retries_the_same_page(self):
         self.collect(page("途中", "next"), TimeoutError("read timed out"), page("確定"), EMPTY)
         self.assertEqual(self.requests[1], self.requests[2])
@@ -167,11 +192,16 @@ class CollectorTest(unittest.TestCase):
 
     def test_failed_publish_preserves_existing_file(self):
         before = self.dest.read_bytes()
-        with patch.object(Path, "replace", side_effect=OSError("simulated disk error")):
+        replace = Path.replace
+        def fail_catalogue(source, target):
+            if target == self.dest:
+                raise OSError("simulated disk error")
+            return replace(source, target)
+        with patch.object(Path, "replace", fail_catalogue):
             with self.assertRaises(OSError):
                 self.collect(page("保存前"))
         self.assertEqual(self.dest.read_bytes(), before)
-        self.assertEqual(set(p.name for p in self.dest.parent.iterdir()), {"tools", "releases.json"})
+        self.assertLessEqual(set(p.name for p in self.dest.parent.iterdir()), {"tools", "releases.json", self.state.name})
 
     def test_first_run_keeps_initial_week_available_for_catch_up(self):
         self.dest.unlink()
