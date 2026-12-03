@@ -8,15 +8,39 @@ permissions:
 concurrency: public-book-releases
 jobs:
   collect:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: python3 tools/releases.py
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Restore unfinished NDL harvest
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .ndl-release-progress.json
+          key: ndl-progress-v1-${{ hashFiles('releases.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ndl-progress-v1-${{ hashFiles('releases.json') }}-
+      - name: Collect public records
+        id: harvest
+        run: timeout --kill-after=10s 18m python3 tools/releases.py
+      - name: Save unfinished NDL harvest
+        if: ${{ !cancelled() && (steps.harvest.outcome == 'success' || steps.harvest.outcome == 'failure') && hashFiles('.ndl-release-progress.json') != '' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .ndl-release-progress.json
+          # A run may finish one window before stopping partway through the next.
+          key: ndl-progress-v1-${{ hashFiles('releases.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Publish updated records
+        if: ${{ !cancelled() && (steps.harvest.outcome == 'success' || steps.harvest.outcome == 'failure') }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          git add releases.json
-          git diff --cached --quiet && exit 0
-          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m 'Update public release catalogue'
-          git pull --rebase origin main
-          git push origin HEAD:main
+          git add -- releases.json
+          git diff --cached --quiet -- releases.json && exit 0
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m 'Update public release catalogue' -- releases.json
+          git pull --rebase origin "$DEFAULT_BRANCH"
+          git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
