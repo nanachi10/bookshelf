@@ -292,16 +292,28 @@ function cloudMerge(base,local,remote){
 }
 async function syncOneShelf(token,secret){
   if(!secret){ const e=Error('暗号化の合言葉を設定してください'); e.needSecret=true; throw e; }
-  const repo=await cloudRequest('',token);
-  if(repo.private!==true) throw Error('同期先の非公開設定を確認してください');
+  let repo;
+  try{
+    repo=await cloudRequest('',token);
+  }catch(e){
+    if(e.status===404){
+      const err=Error('同期先リポジトリ（nanachi10-bookshelf-private-backup）にアクセスできません。トークンの対象リポジトリにこのリポジトリが含まれているか確認してください');
+      err.status=404; err.needAuth=true; throw err;
+    }
+    throw e;
+  }
+  if(repo.private!==true) throw Error('同期先の非公開設定を確認してください（Private にしてください）');
+  const branch=repo.default_branch||'main';
   const path='/contents/live-shelf.json';
   const baseRecord=JSON.parse(localStorage.getItem(cloudBaseKey)||'null');
-  let file=null, remote={books:[],done:[]}, wasEncrypted=false, missingRemote=false;
-  try{
-    file=await cloudRequest(path+'?ref=main',token);
-  }catch(e){
-    if(e.status===404){ missingRemote=true; }
-    else throw e;
+  let file=null, remote={books:[],done:[]}, wasEncrypted=false, missingRemote=repo.size===0;
+  if(!missingRemote){
+    try{
+      file=await cloudRequest(path+'?ref='+encodeURIComponent(branch),token);
+    }catch(e){
+      if(e.status===404||e.status===409){ missingRemote=true; }
+      else throw e;
+    }
   }
   if(file){
     if(baseRecord?.sha===file.sha&&baseRecord?.enc===cloudEncTag){
@@ -330,8 +342,9 @@ async function syncOneShelf(token,secret){
     if(mustWrite){
       const envelope=await encryptShelfPayload({app:'bookshelf',version:3,...data},secret);
       const raw=new TextEncoder().encode(JSON.stringify(envelope));
-      const body={message:'本棚を暗号化同期',branch:'main',content:bytesToB64(raw)};
-      if(sha) body.sha=sha;
+      const body={message:'本棚を暗号化同期',content:bytesToB64(raw)};
+      if(sha){ body.sha=sha; body.branch=branch; }
+      else if(repo.size>0){ body.branch=branch; }
       const put=await cloudRequest(path,token,{method:'PUT',body:JSON.stringify(body)});
       sha=put.content.sha;
     }
