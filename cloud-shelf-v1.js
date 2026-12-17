@@ -317,15 +317,13 @@ async function syncOneShelf(token,secret){
   const branch=repo.default_branch||'main';
   const path='/contents/live-shelf.json';
   const baseRecord=JSON.parse(localStorage.getItem(cloudBaseKey)||'null');
-  let file=null, remote={books:[],done:[]}, wasEncrypted=false, missingRemote=repo.size===0;
-  if(!missingRemote){
-    cloudStep(30,'最新データを取得中');
-    try{
-      file=await cloudRequest(path+'?ref='+encodeURIComponent(branch),token);
-    }catch(e){
-      if(e.status===404||e.status===409){ missingRemote=true; }
-      else throw e;
-    }
+  let file=null, remote={books:[],done:[]}, wasEncrypted=false, missingRemote=false;
+  cloudStep(30,'最新データを取得中');
+  try{
+    file=await cloudRequest(path+'?ref='+encodeURIComponent(branch),token);
+  }catch(e){
+    if(e.status===404||e.status===409){ missingRemote=true; }
+    else throw e;
   }
   if(file){
     if(baseRecord?.sha===file.sha&&baseRecord?.enc===cloudEncTag){
@@ -360,7 +358,6 @@ async function syncOneShelf(token,secret){
       const raw=new TextEncoder().encode(JSON.stringify(envelope));
       const body={message:'本棚を暗号化同期',content:bytesToB64(raw)};
       if(sha){ body.sha=sha; body.branch=branch; }
-      else if(repo.size>0){ body.branch=branch; }
       cloudStep(92,'同期先へ保存中');
       const put=await cloudRequest(path,token,{method:'PUT',body:JSON.stringify(body)});
       sha=put.content.sha;
@@ -400,7 +397,7 @@ async function runShelfSync(){
   }catch(e){
     cloudNeedAuth=!!e.needAuth;
     cloudNeedSecret=!!e.needSecret;
-    cloudStatus(e.status===409||e.status===422?'他の端末の更新を再取得します':e.message);
+    cloudStatus(e.status===409?'他の端末の更新を再取得します':e.message,cloudPct);
   }finally{cloudBusy=false;}
 }
 function importPairingHash(){
