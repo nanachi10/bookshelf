@@ -89,7 +89,7 @@ with sync_playwright() as pw:
  p_rec=pc
  p_rec.locator('#more').click()
  p_rec.locator('#recommend').click()
- expect(p_rec.locator('#card h2')).to_have_text('新しい本のおススメ')
+ expect(p_rec.locator('#card h2')).to_have_text('新しい本のおすすめ')
  expect(p_rec.locator('#recfirst .hit').first).to_be_visible()
  p_rec.evaluate('closeSheet()')
  p_rec.locator('#find').click()

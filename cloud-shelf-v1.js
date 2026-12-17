@@ -10,14 +10,23 @@ const cloudEncTag='aes-gcm-v1';
 const cloudPbkdf2Iter=200000;
 let shelfChangedInOtherTab=false;
 let cloudReady=false,cloudBusy=false,cloudTimer,cloudChoices={},cloudConflicts=[],cloudMessage='';
-let cloudNeedAuth=false,cloudNeedSecret=false;
+let cloudNeedAuth=false,cloudNeedSecret=false,cloudPct=0,cloudDetail='';
 const cloudEq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-function cloudStatus(text){
+function cloudStatus(text,pct=null,detail=''){
   cloudMessage=text;
+  if(pct!==null) cloudPct=pct;
+  cloudDetail=detail;
   const st=document.getElementById('cloudstatus');
   if(st) st.textContent=text;
   const el=document.getElementById('cloudmessage');
-  if(el) el.textContent=text;
+  if(el) el.textContent=detail||text;
+  const bar=document.getElementById('cloudbar');
+  if(bar) bar.style.width=Math.max(0,Math.min(100,cloudPct))+'%';
+  const pctEl=document.getElementById('cloudpct');
+  if(pctEl) pctEl.textContent=cloudPct+'%';
+}
+function cloudStep(pct,detail){
+  cloudStatus(`同期中 ${pct}%`,pct,`${detail}（${pct}%）`);
 }
 function bytesToB64(bytes){
   let bin='';
@@ -293,6 +302,7 @@ function cloudMerge(base,local,remote){
 }
 async function syncOneShelf(token,secret){
   if(!secret){ const e=Error('暗号化の合言葉を設定してください'); e.needSecret=true; throw e; }
+  cloudStep(10,'同期先を確認中');
   let repo;
   try{
     repo=await cloudRequest('',token);
@@ -309,6 +319,7 @@ async function syncOneShelf(token,secret){
   const baseRecord=JSON.parse(localStorage.getItem(cloudBaseKey)||'null');
   let file=null, remote={books:[],done:[]}, wasEncrypted=false, missingRemote=repo.size===0;
   if(!missingRemote){
+    cloudStep(30,'最新データを取得中');
     try{
       file=await cloudRequest(path+'?ref='+encodeURIComponent(branch),token);
     }catch(e){
@@ -320,7 +331,9 @@ async function syncOneShelf(token,secret){
     if(baseRecord?.sha===file.sha&&baseRecord?.enc===cloudEncTag){
       remote=baseRecord.data;
       wasEncrypted=true;
+      cloudStep(55,'変更なし・照合を準備中');
     }else{
+      cloudStep(45,'データを復号中');
       const blob=file.content?file:await cloudRequest('/git/blobs/'+file.sha,token);
       const bytes=b64ToBytes(blob.content);
       const parsed=JSON.parse(new TextDecoder().decode(bytes));
@@ -330,6 +343,7 @@ async function syncOneShelf(token,secret){
     }
   }
   await stateJob(async()=>{
+    cloudStep(70,'PC・スマホの棚を照合中');
     if(shelfChangedInOtherTab) throw Error('別タブで更新されました。再読み込みしてください');
     if(store.bad||store.blocked.size) throw Error('保存データの復旧が必要です');
     const disk=await store.get(KEY);
@@ -337,19 +351,22 @@ async function syncOneShelf(token,secret){
     const local=cloudData(shelfBackup());
     const {data,conflicts}=cloudMerge(baseRecord?.data||{books:[],done:[]},local,remote);
     cloudConflicts=conflicts;
-    if(conflicts.length){cloudStatus('同期の違いを確認');return;}
+    if(conflicts.length){cloudStatus('同期の違いを確認',70,'同じ本の同じ項目に違いがあります');return;}
     let sha=file?file.sha:null;
     const mustWrite=missingRemote||!wasEncrypted||!cloudEq(data,remote);
     if(mustWrite){
+      cloudStep(82,'端末内で暗号化中');
       const envelope=await encryptShelfPayload({app:'bookshelf',version:3,...data},secret);
       const raw=new TextEncoder().encode(JSON.stringify(envelope));
       const body={message:'本棚を暗号化同期',content:bytesToB64(raw)};
       if(sha){ body.sha=sha; body.branch=branch; }
       else if(repo.size>0){ body.branch=branch; }
+      cloudStep(92,'同期先へ保存中');
       const put=await cloudRequest(path,token,{method:'PUT',body:JSON.stringify(body)});
       sha=put.content.sha;
     }
     if(!cloudEq(data,local)){
+      cloudStep(96,'この端末へ反映中');
       if(!await writeShelfState(data.books,{...metaSnapshot(),done:data.done})) throw Error('この端末に保存できませんでした');
       render();
     }
@@ -357,7 +374,8 @@ async function syncOneShelf(token,secret){
       localStorage.setItem(cloudBaseKey,JSON.stringify({sha,enc:cloudEncTag,data}));
     }
     cloudNeedAuth=false;cloudNeedSecret=false;
-    cloudChoices={};cloudStatus('同期済み');
+    cloudChoices={};
+    cloudStatus('同期済み',100,`同期済み · ${data.books.length}冊（暗号化有効）`);
   });
 }
 async function runShelfSync(){
@@ -443,12 +461,13 @@ function openCloudShelf(){
   const needTokenInput=!connected||cloudNeedAuth;
   const needSecretInput=!connected||!hasSecret||cloudNeedSecret;
   const display=v=>v===undefined?'削除':typeof v==='object'?JSON.stringify(v):String(v);
-  openWith('<h2>PC・スマホで同じ本棚を使う</h2>'+
-    (connected?'<p id="cloudmessage" role="status">'+esc(cloudMessage)+(hasSecret&&!cloudNeedSecret?'（暗号化有効）':'')+'</p>':
-    '<p>初回だけ、各端末を非公開の本棚に接続します。棚データは端末内で AES-256-GCM 暗号化してから保存されるため、GitHub上にも平文は残りません。</p><p>GitHubで対象を <b>nanachi10-bookshelf-private-backup</b> だけにし、Contents を Read and write に設定してください。</p><p><a href="https://github.com/settings/personal-access-tokens/new?name=Bookshelf%20sync&amp;contents=write" target="_blank" rel="noopener noreferrer">GitHubで接続用トークンを作成</a></p>')+
-    (needTokenInput?'<label>この端末の接続用トークン（Fine-grained PAT）<input id="cloudaccess" type="password" autocomplete="off" placeholder="github_pat_..."></label>':'')+
-    (needSecretInput?'<label>暗号化の合言葉（PCとスマホで同じものを入力）<input id="cloudsecret" type="password" autocomplete="off" placeholder="8文字以上を推奨"></label>':'')+
-    cloudConflicts.map((c,i)=>'<label>'+esc(c.label)+'<select data-conflict="'+i+'"><option value="">選んでください</option><option value="local">この端末：'+esc(display(c.local))+'</option><option value="remote">同期先：'+esc(display(c.remote))+'</option></select></label>').join('')+
+  const statusText=cloudDetail||(cloudMessage+(hasSecret&&!cloudNeedSecret?'（暗号化有効）':''));
+  openWith('<h2>PC・スマホと自動同期</h2>'+
+    (connected?`<div class="cloud-box"><div class="cloud-row"><span id="cloudmessage" role="status">${esc(statusText)}</span><strong id="cloudpct">${cloudPct}%</strong></div><div class="cloud-track"><div id="cloudbar" class="cloud-fill" style="width:${cloudPct}%"></div></div></div>`:
+    '<p class="meta">初回だけ、各端末を非公開の本棚に接続します。棚データは端末内で AES-256-GCM 暗号化してから保存されるため、GitHub上にも平文は残りません。</p><p class="meta">GitHubで対象を <b>nanachi10-bookshelf-private-backup</b> だけにし、Contents を Read and write に設定してください。</p><p class="meta"><a href="https://github.com/settings/personal-access-tokens/new?name=Bookshelf%20sync&amp;contents=write" target="_blank" rel="noopener noreferrer">GitHubで接続用トークンを作成</a></p>')+
+    (needTokenInput?'<div class="field"><label class="lab" for="cloudaccess">この端末の接続用トークン（Fine-grained PAT）</label><input id="cloudaccess" type="password" autocomplete="off" placeholder="github_pat_..."></div>':'')+
+    (needSecretInput?'<div class="field"><label class="lab" for="cloudsecret">暗号化の合言葉（PCとスマホで同じものを入力）</label><input id="cloudsecret" type="password" autocomplete="off" placeholder="8文字以上を推奨"></div>':'')+
+    cloudConflicts.map((c,i)=>'<div class="field"><label class="lab">'+esc(c.label)+'</label><select data-conflict="'+i+'" style="width:100%"><option value="">選んでください</option><option value="local">この端末：'+esc(display(c.local))+'</option><option value="remote">同期先：'+esc(display(c.remote))+'</option></select></div>').join('')+
     '<div class="menu"><button id="cloudgo">'+(connected?'今すぐ同期':'接続して同期')+'</button>'+(connected&&hasSecret&&!cloudNeedAuth&&!cloudNeedSecret?'<button id="cloudpair">スマホ（別端末）をつなぐQRを表示</button>':'')+(connected?'<button id="cloudstop">この端末の接続を解除</button>':'')+'</div>');
   const shown=cloudConflicts.slice();
   const pairBtn=document.getElementById('cloudpair');

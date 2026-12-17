@@ -7,7 +7,7 @@
    2. 書誌API（国会図書館・openBD）の応答は絶対にキャッシュしない。
       固定化すると新刊が出てこなくなり、抜け巻検出そのものが嘘になる。 */
 
-const V = 'bookshelf-v8';
+const V = 'bookshelf-v9';
 const SHELL = ['./', './index.html', './manifest.json', './cloud-shelf-v1.js', './icon-192.png', './icon-512.png'];
 
 const NEVER = [/ndlsearch\.ndl\.go\.jp/, /api\.openbd\.jp/, /api\.github\.com/]; // 触らない
