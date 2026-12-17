@@ -2,7 +2,7 @@
    copy for merging offline edits; GitHub's blob SHA protects concurrent PUTs.
    Shelf payloads are encrypted client-side (PBKDF2-SHA256 + AES-256-GCM)
    before leaving the device so the remote repository never holds plaintext. */
-const shelfRepo='https://api.github.com/repos/nanachi10/bookshelf-private-backup';
+const shelfRepo='https://api.github.com/repos/nanachi10/nanachi10-bookshelf-private-backup';
 const cloudTokenKey='bookshelf:cloud:access';
 const cloudSecretKey='bookshelf:cloud:secret';
 const cloudBaseKey='bookshelf:cloud:base';
@@ -223,7 +223,7 @@ function openCloudShelf(){
   const display=v=>v===undefined?'削除':typeof v==='object'?JSON.stringify(v):String(v);
   openWith('<h2>PC・スマホで同じ本棚を使う</h2>'+
     (connected?'<p id="cloudmessage" role="status">'+esc(cloudMessage)+(hasSecret&&!cloudNeedSecret?'（暗号化有効）':'')+'</p>':
-    '<p>初回だけ、各端末を非公開の本棚に接続します。棚データは端末内で AES-256-GCM 暗号化してから保存されるため、GitHub上にも平文は残りません。</p><p>GitHubで対象を <b>bookshelf-private-backup</b> だけにし、Contents を Read and write に設定してください。</p><p><a href="https://github.com/settings/personal-access-tokens/new?name=Bookshelf%20sync&amp;contents=write" target="_blank" rel="noopener noreferrer">GitHubで接続用トークンを作成</a></p>')+
+    '<p>初回だけ、各端末を非公開の本棚に接続します。棚データは端末内で AES-256-GCM 暗号化してから保存されるため、GitHub上にも平文は残りません。</p><p>GitHubで対象を <b>nanachi10-bookshelf-private-backup</b> だけにし、Contents を Read and write に設定してください。</p><p><a href="https://github.com/settings/personal-access-tokens/new?name=Bookshelf%20sync&amp;contents=write" target="_blank" rel="noopener noreferrer">GitHubで接続用トークンを作成</a></p>')+
     (needTokenInput?'<label>この端末の接続用トークン（Fine-grained PAT）<input id="cloudaccess" type="password" autocomplete="off" placeholder="github_pat_..."></label>':'')+
     (needSecretInput?'<label>暗号化の合言葉（PCとスマホで同じものを入力）<input id="cloudsecret" type="password" autocomplete="off" placeholder="8文字以上を推奨"></label>':'')+
     cloudConflicts.map((c,i)=>'<label>'+esc(c.label)+'<select data-conflict="'+i+'"><option value="">選んでください</option><option value="local">この端末：'+esc(display(c.local))+'</option><option value="remote">同期先：'+esc(display(c.remote))+'</option></select></label>').join('')+
