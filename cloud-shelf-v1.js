@@ -294,7 +294,14 @@ function cloudMerge(base,local,remote){
       book={};
       for(const field of new Set([...Object.keys(l),...Object.keys(r)])){
         // Cover discovery runs independently on both devices. A usable URL wins.
-        book[field]=field==='cover'&&!cloudEq(a?.cover,l.cover)&&!cloudEq(a?.cover,r.cover)?(r.cover||l.cover||''):choose([id,field],name+' · '+field,a?.[field],l[field],r[field]);
+        if(field==='cover'&&!cloudEq(a?.cover,l.cover)&&!cloudEq(a?.cover,r.cover)){
+          book[field]=r.cover||l.cover||'';
+        }else if(field==='added'&&typeof l.added==='number'&&typeof r.added==='number'){
+          // Keep the earliest registration timestamp instead of asking per book.
+          book[field]=l.added&&r.added?Math.min(l.added,r.added):(l.added||r.added);
+        }else{
+          book[field]=choose([id,field],name+' · '+field,a?.[field],l[field],r[field]);
+        }
       }
     }else book=choose(id,name,a,l,r);
     if(book) merged.push(book);
@@ -468,9 +475,18 @@ function openCloudShelf(){
     '<p class="meta">初回だけ、各端末を非公開の本棚に接続します。棚データは端末内で AES-256-GCM 暗号化してから保存されるため、GitHub上にも平文は残りません。</p><p class="meta">GitHubで対象を <b>nanachi10-bookshelf-private-backup</b> だけにし、Contents を Read and write に設定してください。</p><p class="meta"><a href="https://github.com/settings/personal-access-tokens/new?name=Bookshelf%20sync&amp;contents=write" target="_blank" rel="noopener noreferrer">GitHubで接続用トークンを作成</a></p>')+
     (needTokenInput?'<div class="field"><label class="lab" for="cloudaccess">この端末の接続用トークン（Fine-grained PAT）</label><input id="cloudaccess" type="password" autocomplete="off" placeholder="github_pat_..."></div>':'')+
     (needSecretInput?'<div class="field"><label class="lab" for="cloudsecret">暗号化の合言葉（PCとスマホで同じものを入力）</label><input id="cloudsecret" type="password" autocomplete="off" placeholder="8文字以上を推奨"></div>':'')+
+    (cloudConflicts.length?'<div class="lab">違いのある項目（'+cloudConflicts.length+'件）</div><div class="acts" style="margin:6px 0 10px"><button class="ghost2" id="conflictalllocal">すべて「この端末」にする</button><button class="ghost2" id="conflictallremote">すべて「同期先」にする</button></div>':'')+
     cloudConflicts.map((c,i)=>'<div class="field"><label class="lab">'+esc(c.label)+'</label><select data-conflict="'+i+'" style="width:100%"><option value="">選んでください</option><option value="local">この端末：'+esc(display(c.local))+'</option><option value="remote">同期先：'+esc(display(c.remote))+'</option></select></div>').join('')+
     '<div class="menu"><button id="cloudgo">'+(connected?'今すぐ同期':'接続して同期')+'</button>'+(connected&&hasSecret&&!cloudNeedAuth&&!cloudNeedSecret?'<button id="cloudpair">スマホ（別端末）をつなぐQRを表示</button>':'')+(connected?'<button id="cloudstop">この端末の接続を解除</button>':'')+'</div>');
   const shown=cloudConflicts.slice();
+  const pickAll=side=>{
+    card.querySelectorAll('[data-conflict]').forEach(el=>{ el.value=side; });
+    toast('すべて「'+(side==='local'?'この端末':'同期先')+'」を選びました。「今すぐ同期」で反映します');
+  };
+  const allLocalBtn=document.getElementById('conflictalllocal');
+  if(allLocalBtn) allLocalBtn.onclick=()=>pickAll('local');
+  const allRemoteBtn=document.getElementById('conflictallremote');
+  if(allRemoteBtn) allRemoteBtn.onclick=()=>pickAll('remote');
   const pairBtn=document.getElementById('cloudpair');
   if(pairBtn) pairBtn.onclick=openCloudPair;
   document.getElementById('cloudgo').onclick=async()=>{
