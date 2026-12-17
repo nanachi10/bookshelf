@@ -123,14 +123,15 @@ function makeQrSvg(text){
   for(let i=8;i<size-8;i++){ setFunc(6,i,i%2===0); setFunc(i,6,i%2===0); }
   const al=ALIGN[ver];
   for(const r of al) for(const c of al){
-    if(func[r][c]) continue;
+    // Skip only the 3 corners overlapping finder patterns (NOT timing-pattern intersections)
+    if((r===6&&c===6)||(r===6&&c===size-7)||(r===size-7&&c===6)) continue;
     for(let dr=-2;dr<=2;dr++) for(let dc=-2;dc<=2;dc++)
       setFunc(r+dr,c+dc,Math.max(Math.abs(dr),Math.abs(dc))!==1);
   }
-  setFunc(size-8,8,true); // Dark module
   // Reserve format info areas
   for(let i=0;i<9;i++){ if(!func[8][i]) setFunc(8,i,false); if(!func[i][8]) setFunc(i,8,false); }
-  for(let i=0;i<8;i++){ setFunc(8,size-1-i,false); setFunc(size-1-i,8,false); }
+  for(let i=0;i<8;i++){ setFunc(8,size-1-i,false); if(i<7) setFunc(size-1-i,8,false); }
+  setFunc(size-8,8,true); // Dark module
   // Version info for V>=7
   if(ver>=7){
     let rem=ver;
@@ -198,7 +199,7 @@ function makeQrSvg(text){
   let path='';
   for(let r=0;r<size;r++) for(let c=0;c<size;c++)
     if(bestGrid[r][c]===2) path+=`M${c+qz},${r+qz}h1v1h-1z`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" role="img" aria-label="スマホ接続用QRコード" style="width:min(260px,100%);height:auto;display:block;margin:12px auto;background:#fff;border-radius:8px"><rect width="${dim}" height="${dim}" fill="#fff"/><path d="${path}" fill="#111"/></svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges" role="img" aria-label="スマホ接続用QRコード" style="width:min(300px,100%);height:auto;display:block;margin:12px auto;background:#fff;border-radius:8px"><rect width="${dim}" height="${dim}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
 }
 async function deriveShelfKey(secret,salt){
   if(!crypto?.subtle) throw Error('この環境では暗号化同期を利用できません（HTTPSが必要です）');
