@@ -253,13 +253,16 @@ function scheduleShelfSync(){
 }
 async function cloudRequest(path,token,options={}){
   const response=await fetch(shelfRepo+path,{...options,cache:'no-store',redirect:'error',
-    signal:AbortSignal.timeout(18000),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}});
+    signal:AbortSignal.timeout(18000),headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','Content-Type':'application/json'}});
   if(!response.ok){
+    let apiMsg='';
+    try{ const j=await response.json(); if(j&&j.message) apiMsg=String(j.message); }catch(e){}
     const err=new Error(response.status===401||response.status===403
       ?'同期トークンの有効期限または権限を確認してください'
       :response.status===404?'同期先のファイルまたはリポジトリが見つかりません'
-      :'同期を再試行します（HTTP '+response.status+'）');
+      :'同期エラー（HTTP '+response.status+(apiMsg?'：'+apiMsg:'')+'）');
     err.status=response.status;
+    err.apiMsg=apiMsg;
     if(response.status===401||response.status===403) err.needAuth=true;
     throw err;
   }
@@ -386,8 +389,8 @@ async function runShelfSync(){
     const job=async()=>{
       try{ await syncOneShelf(token,secret); }
       catch(e){
-        if(e.status===409||e.status===422){
-          await new Promise(r=>setTimeout(r,250));
+        if(e.status===409){
+          await new Promise(r=>setTimeout(r,400));
           await syncOneShelf(token,secret);
         }else throw e;
       }
@@ -397,7 +400,8 @@ async function runShelfSync(){
   }catch(e){
     cloudNeedAuth=!!e.needAuth;
     cloudNeedSecret=!!e.needSecret;
-    cloudStatus(e.status===409?'他の端末の更新を再取得します':e.message,cloudPct);
+    const msg=e.status===409?'他の端末の更新と衝突しました（'+((e.apiMsg&&e.apiMsg.slice(0,40))||'再試行してください')+'）':e.message;
+    cloudStatus(msg,cloudPct,msg);
   }finally{cloudBusy=false;}
 }
 function importPairingHash(){
