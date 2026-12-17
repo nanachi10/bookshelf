@@ -7,10 +7,10 @@
    2. 書誌API（国会図書館・openBD）の応答は絶対にキャッシュしない。
       固定化すると新刊が出てこなくなり、抜け巻検出そのものが嘘になる。 */
 
-const V = 'bookshelf-v7';
+const V = 'bookshelf-v8';
 const SHELL = ['./', './index.html', './manifest.json', './cloud-shelf-v1.js', './icon-192.png', './icon-512.png'];
 
-const NEVER = [/ndlsearch\.ndl\.go\.jp/, /api\.openbd\.jp/];        // 触らない
+const NEVER = [/ndlsearch\.ndl\.go\.jp/, /api\.openbd\.jp/, /api\.github\.com/]; // 触らない
 const COVERS= [/images-na\.ssl-images-amazon\.com/,                 // 表紙は貯めてよい
                /^https:\/\/thumbnail\.image\.rakuten\.co\.jp\/@0_mall\/book\/cabinet\//,
                /books\.google\.com/];
@@ -69,18 +69,20 @@ self.addEventListener('fetch', e => {
   if (url.origin === location.origin && url.pathname.startsWith(new URL('share/', self.registration.scope).pathname)) return;
   if (NEVER.some(r => r.test(url.href))) return;    // 書誌APIはそのまま通す
 
-  // ページ本体：ネットワーク優先。取れなければ最後に取れた版を出す
+  // ページ本体と同期スクリプト：ネットワーク優先。取れなければ最後に取れた版を出す
   const isPage = req.mode === 'navigate' ||
                  (url.origin === location.origin &&
                   (url.pathname.endsWith('/') || url.pathname.endsWith('index.html')));
-  if (isPage) {
+  const isSyncScript = url.origin === location.origin && url.pathname.endsWith('/cloud-shelf-v1.js');
+  if (isPage || isSyncScript) {
     /* ネットワーク優先にするだけでは足りない。素の fetch はブラウザのHTTPキャッシュを
        使うので、サーバ上のファイルを直しても古い版が返ってくることがある。
        cache:'reload' で必ず取りに行かせる。ここを緩めると更新が届かなくなる。 */
+    const cacheKey = isSyncScript ? './cloud-shelf-v1.js' : './index.html';
     e.respondWith(
       fetch(req.url, { cache: 'reload', credentials: 'same-origin' })
-        .then(res => put('./index.html', res, e))
-        .catch(() => caches.match('./index.html').then(hit => hit || caches.match('./')))
+        .then(res => put(cacheKey, res, e))
+        .catch(() => caches.match(cacheKey).then(hit => hit || (isPage ? caches.match('./') : undefined)))
     );
     return;
   }

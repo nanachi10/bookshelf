@@ -572,6 +572,9 @@ const classificationIssue=b=>{
    原題が併記されていて、そのままだとバーコードで入れた巻が
    検索で入れた巻と別のシリーズに割れてしまう。 */
 async function fetchByISBN(isbn,signal){
+  // 公開新刊カタログ（NDL由来・メモリ内）にあれば0msで返す
+  const catHit=catalogueByIsbn.get(isbn);
+  if(catHit){ lastError=null; return Object.assign({},catHit); }
   let error=null;
   try{
     const j=await ndlQuery({isbn,cnt:5,signal});
@@ -1860,17 +1863,20 @@ async function spinoffs(g){
    小説と漫画が同居する題名は、版（著者）を選んでから。 */
 const volumeDay=86400000, volumeRetry=new Map();
 const volumeKey=name=>new URL('./__volumes_v'+QVER+'/'+encodeURIComponent(name),location.href).href;
-const catalogue=new Map(), volumeMemory=new Map();
+const catalogue=new Map(), catalogueByIsbn=new Map(), volumeMemory=new Map();
 let releaseReady=Promise.resolve(), releaseThrough='';
 function installReleases(data){
   if(!Array.isArray(data?.rows))return false;
   if(releaseThrough && (!data.through||data.through<releaseThrough))return false;
   releaseThrough=data.through||'';
   catalogue.clear();
+  catalogueByIsbn.clear();
   for(const [isbn,series,vol,author,publisher,date] of data.rows){
     if(!isISBN13(isbn)||!Number.isInteger(vol)||vol<1||vol>200)continue;
+    const rec={isbn,series,vol,author,publisher,date:ym(date),title:series+' '+vol,src:'国会図書館'};
     const k=skey(series); if(!catalogue.has(k))catalogue.set(k,[]);
-    catalogue.get(k).push({isbn,series,vol,author,publisher,date:ym(date),title:series+' '+vol,src:'国会図書館'});
+    catalogue.get(k).push(rec);
+    catalogueByIsbn.set(isbn,rec);
   }
   return true;
 }
@@ -2173,6 +2179,97 @@ async function bulkApply(g,upto,fn,label){
   toast(`${label}変更しました（${n}冊）`);
 }
 
+/* ══ 新しい本のおススメ（端末内のみで計算・外部送信なし） ══
+   公開新刊カタログ（releases.json）と手元の棚を端末内だけで突き合わせ、
+   ①読んでいるシリーズの最新刊 ②棚の著者の新作・別作品 ③注目の新シリーズ（1巻）
+   を待ち時間ゼロで提案する。追加時は既定で「未所持」に入る。 */
+async function openRecommend(){
+  openWith('<h2>新しい本のおススメ</h2><p class="meta">公開新刊一覧を端末内で照合しています（棚のデータは外に送りません）…</p>');
+  const job=viewJob('recommend');
+  if(!catalogue.size) await releaseReady;
+  if(!job.current()) return;
+  if(!catalogue.size){
+    document.getElementById('card').innerHTML='<h2>新しい本のおススメ</h2>'
+      +'<p class="meta" style="padding:12px 0">公開新刊一覧を読み込めませんでした。オンラインの状態で再度お試しください。</p>';
+    return;
+  }
+  let mode='pub', page=0;
+  const draw=()=>{
+    const ownedIsbn=new Set(books.map(b=>b.isbn));
+    const ownedSeries=new Set(books.map(b=>mkey(b.series||b.title)).filter(Boolean));
+    const shelfAuthors=new Set();
+    const pubScore=new Map();
+    books.forEach(b=>{
+      authSet(b.author).forEach(a=>shelfAuthors.add(a));
+      const pk=pkey(b.publisher); if(pk) pubScore.set(pk,(pubScore.get(pk)||0)+1);
+    });
+    const gs=build(books).filter(g=>g.isSeries&&!isDone(g));
+    // 1. 読んでいるシリーズの最新刊
+    const sequels=[], seqSeen=new Set();
+    gs.forEach(g=>{
+      releaseBooks(g).filter(x=>x.vol>g.max&&!ownedIsbn.has(x.isbn)).forEach(x=>{
+        if(seqSeen.has(x.isbn)) return;
+        seqSeen.add(x.isbn); sequels.push(x);
+      });
+    });
+    sequels.sort((a,b)=>(b.date||'').localeCompare(a.date||'')||a.series.localeCompare(b.series)||a.vol-b.vol);
+    // 2. 棚の著者の新作・別作品（まだ持っていないシリーズ）
+    const byAuthor=[], authSeriesSeen=new Set();
+    if(shelfAuthors.size){
+      for(const rows of catalogue.values()){
+        const sorted=rows.slice().sort((a,b)=>a.vol-b.vol);
+        const pick=sorted.find(x=>!ownedIsbn.has(x.isbn));
+        if(!pick) continue;
+        const sk=mkey(pick.series||pick.title);
+        if(!sk||ownedSeries.has(sk)||authSeriesSeen.has(sk)) continue;
+        const overlap=[...authSet(pick.author)].some(a=>shelfAuthors.has(a));
+        if(!overlap) continue;
+        authSeriesSeen.add(sk); byAuthor.push(pick);
+      }
+      byAuthor.sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(a.vol===1?-1:1)-(b.vol===1?-1:1)||a.series.localeCompare(b.series));
+    }
+    // 3. 注目の新シリーズ（第1巻）
+    const firstPool=[];
+    for(const rows of catalogue.values()){
+      const v1=rows.find(x=>x.vol===1&&!ownedIsbn.has(x.isbn));
+      if(!v1) continue;
+      const sk=mkey(v1.series||v1.title);
+      if(!sk||ownedSeries.has(sk)||authSeriesSeen.has(sk)) continue;
+      const score=pubScore.get(pkey(v1.publisher))||0;
+      if(mode==='pub'&&pubScore.size&&!score) continue;
+      firstPool.push({book:v1,score});
+    }
+    firstPool.sort((a,b)=>b.score-a.score||(b.book.date||'').localeCompare(a.book.date||'')||a.book.isbn.localeCompare(b.book.isbn));
+    const pageSize=12;
+    const totalPages=Math.max(1,Math.ceil(firstPool.length/pageSize));
+    const curPage=page%totalPages;
+    const firsts=firstPool.slice(curPage*pageSize,(curPage+1)*pageSize).map(x=>x.book);
+
+    const card=document.getElementById('card');
+    const updated=releaseThrough?`公開新刊カタログ：${esc(releaseThrough)}時点（端末内で照合・外部送信なし）`:'端末内で照合（外部送信なし）';
+    card.innerHTML=`<h2>新しい本のおススメ</h2>
+      <p class="meta">${updated}。追加すると「未所持」に入ります。</p>
+      <div class="lab">読んでいるシリーズの最新刊（${sequels.length}件）</div>
+      <div id="recseq">${sequels.length?results(sequels.slice(0,20)):'<p class="meta">カタログ内に未登録の最新刊はありません。</p>'}</div>
+      <div class="lab">棚の著者の新作・別作品（${byAuthor.length}件）</div>
+      <div id="recauth">${byAuthor.length?results(byAuthor.slice(0,20)):`<p class="meta">${books.length?'同じ著者の未所持作品は見つかりませんでした。':'本を登録すると、同じ著者の新作がここに並びます。'}</p>`}</div>
+      <div class="lab">注目の新シリーズ 第1巻（${firstPool.length}件）</div>
+      <div class="chips" style="margin:6px 0 8px">
+        ${pubScore.size?`<button class="chip ${mode==='pub'?'on':''}" id="recpub">棚の出版社を優先</button>`:''}
+        <button class="chip ${mode==='all'||!pubScore.size?'on':''}" id="recall">すべて</button>
+        ${totalPages>1?`<button class="chip" id="recnext">別の候補を見る（${curPage+1}/${totalPages}）</button>`:''}
+      </div>
+      <div id="recfirst">${firsts.length?results(firsts):'<p class="meta">該当する第1巻はありません。</p>'}</div>`;
+    if(sequels.length) wire(document.getElementById('recseq'),sequels.slice(0,20),'','none');
+    if(byAuthor.length) wire(document.getElementById('recauth'),byAuthor.slice(0,20),'','none');
+    if(firsts.length) wire(document.getElementById('recfirst'),firsts,'','none');
+    const pubBtn=document.getElementById('recpub'); if(pubBtn) pubBtn.onclick=()=>{ mode='pub'; page=0; draw(); };
+    const allBtn=document.getElementById('recall'); if(allBtn) allBtn.onclick=()=>{ mode='all'; page=0; draw(); };
+    const nextBtn=document.getElementById('recnext'); if(nextBtn) nextBtn.onclick=()=>{ page++; draw(); };
+  };
+  draw();
+}
+
 /* ══ 探す（タイトル / 著者 / ISBN のどれでも） ══ */
 document.getElementById('find').onclick=()=>openFind();
 function openFind(q){
@@ -2189,8 +2286,10 @@ function openFind(q){
       `<button data-v="${o.id}" class="${addOwn===o.id?'on':''}">${o.label}</button>`).join('')}</div>
     <div id="fres"></div>
     <div class="acts"><button class="ghost2" id="fbulk">まとめて入力</button>
+      <button class="ghost2" id="frec">おススメ新刊</button>
       <button class="save" id="fgo">検索</button></div>`);
   document.getElementById('fbulk').onclick=()=>openBulkInput();
+  document.getElementById('frec').onclick=()=>openRecommend();
   document.getElementById('fo').onclick=e=>{
     const t=e.target.closest('[data-v]'); if(!t) return;
     addOwn=t.dataset.v;
@@ -2205,11 +2304,26 @@ function openFind(q){
   const preset0=presets().map(x=>({q:x,label:x}));
   let sugT=0, sugSeq=0, findSeq=0;
   const sugCache=new Map();
+  const localSuggest=v=>{
+    const kv=skey(v); if(!kv||!catalogue.size) return [];
+    const seen=new Set(), out=[];
+    for(const rows of catalogue.values()){
+      const x=rows[0]; if(!x) continue;
+      const nm=x.series||x.title, kk=skey(nm);
+      if(seen.has(kk)) continue;
+      if(kk.includes(kv)||skey(x.author||'').includes(kv)){
+        seen.add(kk); out.push({q:nm,label:nm});
+        if(out.length>=6) break;
+      }
+    }
+    return out;
+  };
   document.getElementById('fq').addEventListener('input',()=>{
     clearTimeout(sugT); sugSeq++; findSeq++;
     const job=viewJob('suggest'); viewJob('find');
     const v=norm(document.getElementById('fq').value).trim();
-    fpre.innerHTML=chipsOf(preset0);
+    const localHits=(v.length>=2&&!/^[\d\s\-]+$/.test(v))?localSuggest(v):[];
+    fpre.innerHTML=chipsOf(localHits.length?localHits:preset0);
     if(v.length<2||/^[\d\s\-]+$/.test(v)) return;
     sugT=setTimeout(async()=>{
       const seq=sugSeq; if(!job.current()) return;
@@ -2244,7 +2358,7 @@ function openFind(q){
           out.unshift({q:pre,label:pre});
       }
       if(out.length) fpre.innerHTML=chipsOf(out.slice(0,7));
-    },500);
+    },400);
   });
   const run=async()=>{
     const raw=document.getElementById('fq').value.trim();
@@ -2746,7 +2860,13 @@ async function checkNew(force){
     <p class="meta" id="cnprog" style="padding:10px 0">${esc(gs[0].series)}（1/${gs.length}）…</p>
     <button class="ghost2" id="cncancel">調査を中止</button>
     <div id="cnfound"></div><div id="cneditions"></div>`;
-  const found=[], alternatives=new Map(), seriesLists=new Map(); let err=null, ng=0, stopped=false, succeeded=0, failed=0;
+  const found=[], foundIsbn=new Set(), alternatives=new Map(), seriesLists=new Map(); let err=null, ng=0, stopped=false, succeeded=0, failed=0;
+  const pushFound=(x,g)=>{
+    if(foundIsbn.has(x.isbn)) return false;
+    foundIsbn.add(x.isbn);
+    found.push(Object.assign({},x,{_series:g.series,_from:g.max}));
+    return true;
+  };
   const t0=performance.now();
   /* 見つかるたびに出す。総時間は変わらないが、待っている間に結果が見え、
      その場で追加もできる。追加した巻は次の描き直しで一覧から消える */
@@ -2765,6 +2885,16 @@ async function checkNew(force){
       });
     }
   };
+  // 公開新刊カタログ（releases.json）で既に判明している新刊は0msで先行表示する
+  let preFound=false;
+  active.forEach(g=>{
+    releaseBooks(g).filter(x=>x.vol>g.max&&!books.some(b=>b.isbn===x.isbn))
+      .forEach(x=>{ if(pushFound(x,g)) preFound=true; });
+  });
+  if(preFound){
+    found.sort((a,b)=>a._series.localeCompare(b._series)||a.vol-b.vol);
+    paint();
+  }
   const cancel=document.getElementById('cncancel');
   cancel.onclick=()=>{
     checkSeq++; job.cancel(); cancel.hidden=true;
@@ -2803,9 +2933,12 @@ async function checkNew(force){
     if(seq!==checkSeq) return;
     if(!saved){ succeeded--; failed++; err=new Error('確認結果を保存できませんでした'); stopped=true; break; }
     if(mine.length){
-      mine.forEach(x=>found.push(Object.assign({},x,{_series:g.series,_from:g.max})));
-      found.sort((a,b)=>a._series.localeCompare(b._series)||a.vol-b.vol);
-      paint();
+      let addedAny=false;
+      mine.forEach(x=>{ if(pushFound(x,g)) addedAny=true; });
+      if(addedAny){
+        found.sort((a,b)=>a._series.localeCompare(b._series)||a.vol-b.vol);
+        paint();
+      }
     }
     if(i<gs.length-1){ try{ await waitRequest(250,job.signal); }catch(e){return;} }        // 国会図書館に連打しない
   }
@@ -2953,40 +3086,64 @@ function wire(box,items,q,own){
     };
   });
   const bulk=box.querySelector('#bulk');
-  if(bulk) bulk.onclick=async()=>{
-    const sel=((box.querySelector('#bed')||{}).value)||null;   // 版の選択（あれば）
-    /* 入れる巻は検索時の控え（bulkEds）から組む。以前はここで searchSeriesAll を
-       引き直していて2〜6秒待たせていたが、範囲プルダウンの選択肢も bulkEds から
-       作っており、画面に見えている巻と実際に入る巻はこのデータで一致する */
-    let list=[];
-    if(sel==='both'){
-      const m=new Map();
-      bulkEds.forEach(e=>e.vols.forEach(x=>{
-        const kk=e.ak+'|'+e.pk+'#'+x.vol; if(!m.has(kk)) m.set(kk,x); }));
-      list=[...m.values()].sort((a,b)=>a.vol-b.vol);
-    }else if(sel){
-      const e=bulkEds.find(x=>x.ak+'|'+x.pk===sel);
-      list=e?[...e.vols.values()].sort((a,b)=>a.vol-b.vol):[];
-    }else{
-      // 版の選択が無いときは従来どおり：主版＋足りない巻を他の版から補う
+  if(bulk){
+    const bedEl=box.querySelector('#bed'), bfromEl=box.querySelector('#bfrom'), btoEl=box.querySelector('#bto');
+    const baseSeries=bulkList[0]?seriesOf(bulkList[0]).series:'';
+    const resolveBulkRaw=()=>{
+      const sel=(bedEl&&bedEl.value)||null;
+      if(sel==='both'){
+        const m=new Map();
+        bulkEds.forEach(e=>e.vols.forEach(x=>{
+          const kk=e.ak+'|'+e.pk+'#'+x.vol; if(!m.has(kk)) m.set(kk,x); }));
+        return [...m.values()].sort((a,b)=>a.vol-b.vol);
+      }
+      if(sel){
+        const e=bulkEds.find(x=>x.ak+'|'+x.pk===sel);
+        return e?[...e.vols.values()].sort((a,b)=>a.vol-b.vol):[];
+      }
       const vols=new Map();
       bulkEds.forEach(e=>e.vols.forEach(x=>{ if(!vols.has(x.vol)) vols.set(x.vol,x); }));
-      list=[...vols.values()].sort((a,b)=>a.vol-b.vol);
-    }
-    if(!list.length) list=bulkList;                         // 念のための逃げ道
-    // 範囲の指定（プルダウン）があればそれで絞る
-    const from=+((box.querySelector('#bfrom')||{}).value||1);
-    const toSel=(box.querySelector('#bto')||{}).value||'all';
-    list=list.filter(x=>!books.some(b=>b.isbn===x.isbn))
-      .filter(x=>!x.vol||(x.vol>=from&&(toSel==='all'||x.vol<=+toSel)));
-    const got=await addMany(list,pick()); if(!got) return;
-    const n=got.length;
-    fillCoversFor(got);          // 表紙はあとから届けばよい。待たせない
-    if(!n){ bulk.textContent='追加できる巻がありませんでした'; bulk.classList.add('done'); return;
-    }
-    bulk.textContent=`${n}冊を${ownLabel(pick())}で追加しました`;
-    bulk.classList.add('done'); bulk.onclick=null;
-  };
+      const out=[...vols.values()].sort((a,b)=>a.vol-b.vol);
+      return out.length?out:bulkList;
+    };
+    const resolveBulkList=()=>{
+      const from=+((bfromEl&&bfromEl.value)||1);
+      const toSel=(btoEl&&btoEl.value)||'all';
+      return resolveBulkRaw()
+        .filter(x=>!books.some(b=>b.isbn===x.isbn))
+        .filter(x=>!x.vol||(x.vol>=from&&(toSel==='all'||x.vol<=+toSel)));
+    };
+    const syncRange=()=>{
+      if(!bfromEl||!btoEl) return;
+      const vols=[...new Set(resolveBulkRaw().map(x=>x.vol).filter(Boolean))].sort((a,b)=>a-b);
+      if(!vols.length) return;
+      bfromEl.innerHTML=vols.map(v=>`<option value="${v}">${v}</option>`).join('');
+      btoEl.innerHTML='<option value="all">取得できた最後の巻まで</option>'
+        +vols.slice().reverse().map(v=>`<option value="${v}">${v}巻</option>`).join('');
+    };
+    const updateBulkLabel=()=>{
+      if(bulk.classList.contains('done')) return;
+      const n=resolveBulkList().length;
+      bulk.disabled=!n;
+      bulk.textContent=n?`${baseSeries} をまとめて追加（${n}冊）`:`${baseSeries}（追加できる巻なし）`;
+    };
+    if(bedEl) bedEl.onchange=()=>{ syncRange(); updateBulkLabel(); };
+    if(bfromEl) bfromEl.onchange=updateBulkLabel;
+    if(btoEl) btoEl.onchange=updateBulkLabel;
+    updateBulkLabel();
+    bulk.onclick=async()=>{
+      /* 入れる巻は検索時の控え（bulkEds）から組む。以前はここで searchSeriesAll を
+         引き直していて2〜6秒待たせていたが、範囲プルダウンの選択肢も bulkEds から
+         作っており、画面に見えている巻と実際に入る巻はこのデータで一致する */
+      const list=resolveBulkList();
+      const got=await addMany(list,pick()); if(!got) return;
+      const n=got.length;
+      fillCoversFor(got);          // 表紙はあとから届けばよい。待たせない
+      if(!n){ bulk.textContent='追加できる巻がありませんでした'; bulk.classList.add('done'); return; }
+      bulk.textContent=`${n}冊を${ownLabel(pick())}で追加しました`;
+      bulk.classList.add('done'); bulk.onclick=null;
+    };
+  }
   box.querySelectorAll('.go').forEach(btn=>btn.onclick=async()=>{
     const x=items[+btn.dataset.i]; btn.textContent='…';
     const b=await add(x.isbn,{own:pick(),quiet:true,rec:x});
@@ -3222,6 +3379,7 @@ document.getElementById('more').onclick=()=>{
     </div>
     <div class="lab">調べる</div>
     <div class="menu">
+      <button id="recommend">新しい本のおススメ</button>
       <button id="new">新刊を調べる${fresh?`　<span class="fresh">新刊${fresh}</span>`:''}</button>
       <button id="covfill">表紙を補う（openBD で一括）</button>
     </div>
@@ -3258,6 +3416,7 @@ document.getElementById('more').onclick=()=>{
   document.getElementById('photoimport').onclick=openPhotoImport;
   document.getElementById('binput').onclick=()=>openBulkInput();
   document.getElementById('usb').onclick=()=>openScanUSB();
+  document.getElementById('recommend').onclick=()=>openRecommend();
   document.getElementById('new').onclick=()=>checkNew();
   document.getElementById('covfill').onclick=()=>fillCovers();
   document.getElementById('net').onclick=()=>{
