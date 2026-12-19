@@ -73,12 +73,23 @@ def read_page(params, deadline):
             time.sleep(delay)
 
 
+# Same rule as ndlName in index.html: trailing dates/occupations only tell namesakes apart.
+NAME_NOTE = re.compile(r'(?:\d{4}-.*|-\d{4}|(?:pub|active|fl)\b.*|漫画家|漫画原作者|小説家|脚本家|放送作家'
+                       r'|絵本作家|児童文学作家|推理作家|作家|イラストレーター|画家)', re.I)
+
+
+def person_name(raw):
+    first, *rest = re.split(r',\s*', raw)
+    keep = [x for x in rest[:1] if not NAME_NOTE.fullmatch(x)]
+    return ''.join([first, *keep, *(x for x in rest[1:] if re.fullmatch(r'\d+世', x))])
+
+
 def add_records(doc, rows):
     for it in doc.findall('.//{*}BibResource'):
         vol = it.findtext('{*}volume/{*}Description/{*}value','')
         if not re.fullmatch(r'[0-9０-９]{1,3}',vol) or not 1<=int(vol)<=200: continue
         title = it.findtext('{http://purl.org/dc/elements/1.1/}title/{*}Description/{*}value','')
-        author = re.sub(r',\s*\d{4}-.*','',it.findtext('{*}creator/{*}Agent/{*}name','')).replace(', ','')
+        author = person_name(it.findtext('{*}creator/{*}Agent/{*}name',''))
         pub = it.findtext('{*}publisher/{*}Agent/{*}name','')
         date = it.findtext('{*}issued','')
         if not (title and author and pub and date[:4].isdigit()) or date[:4]<'2024': continue

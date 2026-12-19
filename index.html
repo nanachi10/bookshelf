@@ -758,6 +758,14 @@ function ndlSplit(s){
           alt:tail.replace(/[.,\s]*\d{1,3}\s*$/,'').trim()};
 }
 const ndlTitle=s=>ndlSplit(s).base;
+/* 著者は「夏目, 漱石, 1867-1916」「西, 修, 漫画家」「saku, 漫画家」の形で来る。
+   後ろの付記（生没年・職業）は同名の人を見分けるための札で、同じ人でも付いたり付かなかったりする。
+   「魔男のイチ」は11巻だけ「漫画家」が付き、別人扱いになって新刊から漏れていた。
+   「16世」だけは名前の一部として残す。 */
+const JOB='(?:漫画家|漫画原作者|小説家|脚本家|放送作家|絵本作家|児童文学作家|推理作家|作家|イラストレーター|画家)';
+const ndlNote=new RegExp('^(?:\\d{4}-.*|-\\d{4}|(?:pub|active|fl)\\b.*|'+JOB+')$','i');
+const ndlName=s=>String(s||'').split(/,\s*/)
+  .filter((x,i)=>i===0||(i===1?!ndlNote.test(x):/^\d+世$/.test(x))).join('');
 
 /* 同じ検索を二段で覚えておく。
    メモリ（10分・進行中の取得も共有）に加えて、端末にも控えを残す：
@@ -768,7 +776,7 @@ const ndlTitle=s=>ndlSplit(s).base;
    SWで書誌を固定化しない方針はそのまま——これは期限と逃げ道つきの控え。 */
 const qcache=new Map();
 const QKEY='bookshelf:qcache';
-const QVER=3; // 分割取得の完全性・番号未確定の記録を持たない旧控えは再利用しない。
+const QVER=4; // 著者の付記（「漫画家」など）で版が割れている旧控えは再利用しない。
 const queryIssue=items=>{
   const c=items&&items.coverage;
   if(c&&(!c.complete||c.stale)){
@@ -934,8 +942,7 @@ async function ndlFetch(u,signal){
     const base=sp.base; if(!base) return;
     const label=textOf(it,'dcndl:volume'), parsed=ndlSeries(base,label);
     out.push(Object.assign({isbn, alt:sp.alt, _recordId:textOf(it,'guid')||textOf(it,'link'),title: label?base+' '+norm(label):base,
-      // 「夏目, 漱石, 1867-1916」の形で来る。生没年は落として姓名だけ繋ぐ
-      author:(textOf(it,'dc:creator')||'').replace(/,\s*\d{4}-(\d{4})?/g,'').replace(/,\s*/g,''),
+      author:ndlName(textOf(it,'dc:creator')),
       publisher:textOf(it,'dc:publisher'),
       date:ym(textOf(it,'dcterms:issued')||textOf(it,'dc:date')),
       cover:'', src:'国会図書館'},parsed));
@@ -1144,9 +1151,13 @@ async function addMany(records,own){
    1つに潰れ、巻が重なったほうが棚から見えなくなる（オーバーロードは
    小説19巻と漫画8巻が同じ見出しで、漫画の1〜8巻が触れなくなっていた）。
    著者は「丸山くがね／著」「丸山くがね、so-bin」のような揺れがあるので、
-   先頭の1人だけを取り、肩書きを落として比べる。 */
-const akey=s=>skey(String(s||'').split(/[、,\/／]/)[0]
+   先頭の1人だけを取り、肩書きを落として比べる。
+   「西修漫画家」のように付記が名前に繋がったまま登録済みの本や新刊一覧の行も、
+   保存データは書き換えず、ここで同じ人として束ねる。 */
+const akeyOld=s=>skey(String(s||'').split(/[、,\/／]/)[0]
   .replace(/\s*[／\/]?\s*(著|作|画|原作|イラスト|漫画)\s*$/,''));
+const jobTail=new RegExp('^(.{2,}?)(?:'+JOB+'|pub\\.\\d{4}.*)$');
+const akey=s=>akeyOld(s).replace(jobTail,'$1');
 // 出版社の突き合わせ鍵。「[KADOKAWA]」のような角括弧や「株式会社」の飾りを落とす
 const pkey=s=>skey(String(s||'').replace(/[\[\]（）()]/g,'').replace(/^株式会社/,''));
 
@@ -2593,10 +2604,12 @@ function logAct(type,detail,ms){
    共有すると片方が新刊の確認から外れてしまう。
    版が分かれていない束の鍵は従来のままなので、既に付けた印は保たれる。 */
 const gkey=g=>skey(g.series||'')+'|'+akey(g.author)+(g.edition?'|'+pkey(g.edition):'');
-const isDone=g=>doneKeys.has(gkey(g));
+// 付記つきの著者名で付けた完結の印も、書き換えずに読めるようにする
+const doneKeysOf=g=>[gkey(g),...(g.items||[]).map(b=>skey(g.series||'')+'|'+akeyOld(b.author)+(g.edition?'|'+pkey(g.edition):''))];
+const isDone=g=>doneKeysOf(g).some(k=>doneKeys.has(k));
 async function toggleDone(g){
   const k=gkey(g);
-  if(!await changeMeta(m=>{ const keys=new Set(m.done); keys.has(k)?keys.delete(k):keys.add(k); m.done=[...keys]; return m; })) return null;
+  if(!await changeMeta(m=>{ const keys=new Set(m.done), on=doneKeysOf(g).filter(x=>keys.has(x)); on.length?on.forEach(x=>keys.delete(x)):keys.add(k); m.done=[...keys]; return m; })) return null;
   logAct(doneKeys.has(k)?'完結にした':'完結を外した',g.series||'');
   return doneKeys.has(k);
 }
@@ -2868,7 +2881,7 @@ async function runBulkInput(){
    結果は保存しない。持ち越すと「最新巻」が古いまま固定されて、
    抜け巻検出そのものが嘘になるため、押すたびに引き直す。 */
 let checkSeq=0;
-async function checkNew(force){
+async function checkNew(force,only){
   const job=viewJob('new'), seq=++checkSeq;
   const box=document.getElementById('card');
   const all=build(books).filter(g=>g.isSeries);
@@ -2886,7 +2899,7 @@ async function checkNew(force){
   /* その題名では国会図書館に1冊も無い（手で入れた本や、正式と違う題名）。
      何度聞いても空振りなので、しばらく飛ばす */
   const dead=g=>{ const m=seriesMeta(g); return !!m&&m.parserVersion===QVER&&m.miss&&Date.now()-(m.checkedAt||0)<30*86400000; };
-  const gs=force?active.slice():active.filter(g=>!recent(g)&&!dead(g));
+  const gs=only?active.filter(g=>only.has(gkey(g))):force?active.slice():active.filter(g=>!recent(g)&&!dead(g));
   const nRecent=active.filter(g=>recent(g)).length;
   const nDead=active.filter(g=>!recent(g)&&dead(g)).length;
   if(!gs.length){
@@ -2906,8 +2919,9 @@ async function checkNew(force){
   box.innerHTML=`<div class="lab">新刊を調べています</div>
     <p class="meta" id="cnprog" style="padding:10px 0">${esc(gs[0].series)}（1/${gs.length}）…</p>
     <button class="ghost2" id="cncancel">調査を中止</button>
-    <div id="cnfound"></div><div id="cneditions"></div>`;
+    <div id="cnfailed"></div><div id="cnfound"></div><div id="cneditions"></div>`;
   const found=[], foundIsbn=new Set(), alternatives=new Map(), seriesLists=new Map(); let err=null, ng=0, stopped=false, succeeded=0, failed=0;
+  const missed=new Map();                    // 確認できなかった作品 → 理由
   const pushFound=(x,g)=>{
     if(foundIsbn.has(x.isbn)) return false;
     foundIsbn.add(x.isbn);
@@ -2925,7 +2939,13 @@ async function checkNew(force){
     wire(fbox,live,'','none');                 // 新刊はまだ持っていないので既定を「未所持」に
     const edbox=document.getElementById('cneditions');
     if(edbox){
-      edbox.innerHTML=[...alternatives.values()].map(g=>`<button class="ghost2" data-alt="${esc(g.key)}">${esc(g.series)}：別の版・出版社の巻を確認</button>`).join('');
+      /* 版の見分けは著者・出版社の書き方しだいで外れることがある。手持ちより新しい巻が
+         別の版側にあるなら、巻数まで出して見落とさせない */
+      edbox.innerHTML=[...alternatives.values()].map(({g,eds})=>{
+        const newer=eds.map(e=>({e,vols:[...new Set(e.items.map(x=>x.vol).filter(v=>v>g.max))]})).filter(x=>x.vols.length)
+          .map(x=>`${esc(runs(x.vols))}巻が別の版（${esc(edLabel(x.e))}）にあります`);
+        return `<button class="ghost2" data-alt="${esc(g.key)}">${esc(g.series)}：${newer.join('、')||'別の版・出版社の巻を確認'}</button>`;
+      }).join('');
       edbox.querySelectorAll('[data-alt]').forEach(btn=>btn.onclick=()=>{
         const g=build(books).find(x=>x.key===btn.dataset.alt); if(!g) return;
         volPicker(g);
@@ -2957,13 +2977,14 @@ async function checkNew(force){
     // fresh: 新刊の有無だけはキャッシュを信じず、必ず引き直す
     try{ list=await searchSeries(g.series,akey(g.author)+'|'+pkey(g.edition||''),true,job.signal,seriesLists); }catch(e){ e0=e; }
     if(seq!==checkSeq) return;
-    if(list.editions&&list.editions.length||e0&&e0.editions) alternatives.set(g.key,g);
-    if(e0&&e0.name==='EditionAmbiguousError'){ err=e0; failed++; paint(); continue; }
+    const others=e0?e0.editions:list.editions;
+    if(others&&others.length) alternatives.set(g.key,{g,eds:others});
+    if(e0&&e0.name==='EditionAmbiguousError'){ err=e0; failed++; missed.set(g,e0); paint(); continue; }
     if(e0){
       /* 断られたら間を空けて次へ。3作品続けて失敗したら、そこで切り上げる。
          叩き続けても通らないうえ、迷惑をかける */
-      err=e0; ng++; failed++;
-      if(ng>=3){ stopped=true; break; }
+      err=e0; ng++; failed++; missed.set(g,e0);
+      if(ng>=3){ stopped=true; gs.slice(i+1).forEach(x=>missed.set(x,null)); break; }
       try{ await waitRequest(ng*5000,job.signal); }catch(e){return;}
       continue;
     }
@@ -2978,7 +2999,8 @@ async function checkNew(force){
       m.newAt=Date.now(); return m;
     });
     if(seq!==checkSeq) return;
-    if(!saved){ succeeded--; failed++; err=new Error('確認結果を保存できませんでした'); stopped=true; break; }
+    if(!saved){ succeeded--; failed++; err=new Error('確認結果を保存できませんでした'); stopped=true;
+      missed.set(g,err); gs.slice(i+1).forEach(x=>missed.set(x,null)); break; }
     if(mine.length){
       let addedAny=false;
       mine.forEach(x=>{ if(pushFound(x,g)) addedAny=true; });
@@ -3008,6 +3030,13 @@ async function checkNew(force){
         +(skipped?`（完結の${skipped}作品は除く）`:'')
         +(!force&&nRecent?`（24時間以内に調べた${nRecent}作品は除く）`:'')
         +(!force&&nDead?`（国会図書館に記録が無い${nDead}作品は除く）`:'');
+  const fb=document.getElementById('cnfailed');
+  if(fb&&missed.size){
+    fb.innerHTML=`<div class="lab">確認できていない作品</div><div class="rows">${[...missed].map(([g,e])=>
+      `<div class="r"><span>${esc(g.series)}</span><span>${esc(e?errText(e):'まだ調べていません')}</span></div>`).join('')}</div>
+      <button class="bulk" id="cnretry">この${missed.size}作品だけもう一度調べる</button>`;
+    document.getElementById('cnretry').onclick=()=>checkNew(true,new Set([...missed.keys()].map(gkey)));
+  }
   paint();
 }
 
@@ -3272,6 +3301,25 @@ function openScanUSB(){
   };
 }
 
+/* 書籍は上段が ISBN（978/979）、下段が分類と価格（192…）の二段バーコード。
+   検出器は写ったものを順不同で全部返すので、先頭だけを見ると下段が勝ったときに
+   上段を捨ててしまう。全部見て ISBN を選ぶ。複数あれば枠の中央に近いもの。 */
+function pickCode(codes,midY){
+  const all=codes.map(c=>({v:String(c.rawValue||'').replace(/\D/g,''),
+    d:c.boundingBox?Math.abs(c.boundingBox.y+c.boundingBox.height/2-midY):0}));
+  const hit=all.filter(x=>isISBN13(x.v)).sort((a,b)=>a.d-b.d)[0];
+  return {isbn:hit?hit.v:null, lower:!hit&&all.some(x=>/^19[12]/.test(x.v))};
+}
+/* 画面の枠が映像のどこに当たるか。video は object-fit:cover なので、
+   はみ出して切れたぶんを足して戻す。横は棒の両脇の余白が要るので画面幅いっぱい使う。 */
+function reticleCrop(vw,vh,view,frame){
+  if(!vw||!vh||!view.width||!view.height) return null;
+  const k=Math.max(view.width/vw,view.height/vh);
+  const ox=(vw*k-view.width)/2, oy=(vh*k-view.height)/2;
+  const y=Math.max(0,(frame.top-view.top+oy)/k), b=Math.min(vh,(frame.bottom-view.top+oy)/k);
+  return b-y<1?null:{x:Math.round(ox/k),y:Math.round(y),w:Math.round(view.width/k),h:Math.round(b-y)};
+}
+const SCAN_HINT='裏表紙の<b>上段</b>（978…）を枠に合わせてください';
 document.getElementById('scan').onclick=async()=>{
   if(scanStarting||stream) return;             // 許可待ちの連打で二重にカメラを開かない
   // カメラが使えない端末（Windows の Chrome など）はUSBリーダー用の画面へ回す
@@ -3302,14 +3350,22 @@ document.getElementById('scan').onclick=async()=>{
     document.getElementById('log').innerHTML=''; camGot=[];
     try{ history.pushState({sc:1},''); }catch(e){}   // 戻るキーで閉じられるようにする
 
+    const cut=document.createElement('canvas'), pen=cut.getContext('2d',{willReadFrequently:true});
+    const frame=document.querySelector('#scanner .reticle'), hint=document.getElementById('hint');
+    let lowerT=0;
     loop=setInterval(async()=>{
     if(busy) return; busy=true;
     try{
-      const [code]=await det.detect(video);
+      const c=reticleCrop(video.videoWidth,video.videoHeight,video.getBoundingClientRect(),frame.getBoundingClientRect());
+      if(!c) return;                           // 映像の大きさが決まる前
+      if(cut.width!==c.w||cut.height!==c.h){ cut.width=c.w; cut.height=c.h; }
+      pen.drawImage(video,c.x,c.y,c.w,c.h,0,0,c.w,c.h);
+      const {isbn:v,lower}=pickCode(await det.detect(cut),c.h/2);
       if(seq!==scanSeq) return;
-      if(code){
-        const v=code.rawValue.replace(/\D/g,'');
-        if(isISBN13(v)){
+      // 下段の案内は ISBN が無いときだけ。外れたら元の案内へ戻す
+      if(lower){ lowerT=Date.now(); hint.textContent='それは下段です。上段（978…）を枠に合わせてください'; }
+      else if(lowerT&&(v||Date.now()-lowerT>1500)){ lowerT=0; hint.innerHTML=SCAN_HINT; }
+      if(v){
           if(navigator.vibrate) navigator.vibrate(35);
           const f=document.getElementById('flash');
           f.classList.remove('go'); void f.offsetWidth; f.classList.add('go');
@@ -3322,9 +3378,6 @@ document.getElementById('scan').onclick=async()=>{
             else  pushLog('情報が見つかりません（'+v+'）');
           }
           await sleep(1000);
-        }else if(v.startsWith('192')){
-          document.getElementById('hint').textContent='それは下段です。上段（978…）を読ませてください';
-        }
       }
     }catch(e){}
       finally{ if(seq===scanSeq) busy=false; }
@@ -3354,7 +3407,7 @@ function stopScan(fromPop){
   // 読んだぶんの表紙は、閉じたところでまとめて1回聞く
   if(camGot.length) fillCoversFor(camGot.splice(0));
   document.getElementById('scanner').classList.remove('on');
-  document.getElementById('hint').innerHTML='裏表紙の<b>上段</b>（978…）を枠に合わせてください';
+  document.getElementById('hint').innerHTML=SCAN_HINT;
   if(!fromPop && history.state && history.state.sc){ ignorePop++; history.back(); }
 }
 document.getElementById('stop').onclick=()=>stopScan();

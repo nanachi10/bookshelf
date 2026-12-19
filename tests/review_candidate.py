@@ -2,6 +2,7 @@
 No user's browser, camera or external API is used. Slow/failing responses are fake.
 """
 import argparse
+import itertools
 import json
 import subprocess
 from pathlib import Path
@@ -27,9 +28,10 @@ def main():
     parser.add_argument('--output',required=True)
     parser.add_argument('--revision')
     parser.add_argument('--baseline-only',action='store_true')
+    parser.add_argument('--shard',default='0/1',help='i/n: run every n-th case, so n processes together cover all')
     args=parser.parse_args()
     source=subprocess.check_output(['git','show',args.revision+':index.html'],cwd=ROOT) if args.revision else None
-    reports=[]
+    reports=[];shard,shards=map(int,args.shard.split('/'));turn=itertools.count()
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True,executable_path=str(Path.home()/
             'AppData/Local/ms-playwright/chromium-1208/chrome-win64/chrome.exe'),args=['--disable-gpu'])
@@ -47,8 +49,10 @@ def main():
                 'new_release_reuses_one_fresh_lookup_for_two_editions','large_shelf_pages_without_losing_books_or_nodes'}
             if args.baseline_only and name not in baseline_cases:
                 return
+            if next(turn)%shards!=shard:
+                return
             context=browser.new_context(service_workers='block',viewport=dict(width=390,height=844))
-            seed=seed or {KEY:json.dumps([BASE_BOOK]),META:json.dumps(META0)}
+            seed={'bookshelf:layout':'series',**(seed or {KEY:json.dumps([BASE_BOOK]),META:json.dumps(META0)})}
             context.add_init_script('''if(!localStorage.getItem('fixture-seeded')){
                 const seed='''+json.dumps(seed)+''';for(const [k,v] of Object.entries(seed))localStorage.setItem(k,v);
                 localStorage.setItem('fixture-seeded','1');}''')
@@ -152,7 +156,7 @@ def main():
 
         def photo_paste(page):
             new=dict(BOOK2,isbn='9780306406157',editionLabel='漫画')
-            payload=dict(books=[new,new,dict(BOOK2,isbn='Mmanual')],sort='title')
+            payload=dict(books=[new,new,dict(BOOK2,isbn='Mmanual')],sort='added')
             def preview():
                 page.click('#more')
                 page.click('#photoimport')
@@ -165,7 +169,7 @@ def main():
             page.wait_for_function('books.length===2')
             page.reload()
             page.wait_for_function('books.length===2')
-            assert page.evaluate('sortBy')=='added'
+            assert page.evaluate('sortBy')=='title'
             preview()
             assert page.locator('#importcommit').is_disabled()
             return 'paste, edition preview, preserved settings, reload and duplicate-only retry'
@@ -209,7 +213,7 @@ def main():
                      PENDING:json.dumps(dict(version=1,before=dict(books=[BASE_BOOK],meta=META0)))}
         def recovered(page):
             state=page.evaluate(SNAPSHOT)
-            assert len(state['books'])==1 and state['sort']=='added',state
+            assert len(state['books'])==1 and state['sort']=='title',state
             assert len(json.loads(state['raw']))==1 and not state['blocked'],state
             assert page.evaluate('JSON.parse(localStorage.getItem(PENDING))') is None
             return 'interrupted two-key import restored old shelf/settings on startup'
@@ -594,6 +598,113 @@ def main():
             assert page.locator('.book').count()==2000
             return dict(first=60,next=120,all=2000,first_node_preserved=True)
         case('large_shelf_pages_without_losing_books_or_nodes',paging)
+        ICHI=dict(BASE_BOOK,title='魔男のイチ 9',series='魔男のイチ',vol=9,isbn='9784088851013',author='西修',publisher='集英社')
+        ICHI_SEED={KEY:json.dumps([ICHI]),META:json.dumps(META0)}
+        def ndl_xml(rows):
+            items=''.join(f"""<item><title>魔男のイチ</title><guid>g{v}</guid><dc:title>魔男のイチ</dc:title>
+              <dcndl:volume>{v}</dcndl:volume><dc:creator>{a}</dc:creator><dc:creator>宇佐崎, しろ</dc:creator>
+              <dc:publisher>{pub}</dc:publisher><dcterms:issued>2026.{v}</dcterms:issued><dcndl:publicationPlace>JP</dcndl:publicationPlace>
+              <dc:identifier xsi:type="dcndl:ISBN13">{isbn}</dc:identifier></item>""" for isbn,v,a,pub in rows)
+            return f"""<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcndl="http://ndl.go.jp/dcndl/terms/"
+              xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+              xmlns:openSearch="http://a9.com/-/spec/opensearchrss/1.0/"><channel>
+              <openSearch:totalResults>{len(rows)}</openSearch:totalResults>{items}</channel></rss>"""
+        def check_with(page,rows):
+            return page.evaluate("""async xml=>{requestData=async()=>xml;catalogue.clear();openWith('<h2>New</h2>');
+              await checkNew(true);return {vols:Object.values(meta.series).map(x=>x.newVols),
+              text:document.getElementById('card').innerText,stored:books.map(b=>b.author)};}""",ndl_xml(rows))
+
+        def author_note(page):
+            # Real NDL shape: only the newest volume carries the occupation note.
+            state=check_with(page,[['9784088851013',9,'西, 修','集英社'],['9784088852072',10,'西, 修','集英社'],
+                                   ['9784088850009',11,'西, 修, 漫画家','集英社']])
+            assert state['vols']==[[10,11]] and '別の版' not in state['text'],state
+            return state
+        case('author_occupation_note_does_not_hide_latest_volume',author_note,ICHI_SEED)
+
+        def author_names(page):
+            names=page.evaluate("""()=>['夏目, 漱石, 1867-1916','西, 修, 漫画家','saku, 漫画家','INA, pub. 2026',
+              '千, 宗室, 16世','Masaki','長月　達平'].map(ndlName)""")
+            assert names==['夏目漱石','西修','saku','INA','千宗室16世','Masaki','長月　達平'],names
+            keys=page.evaluate("""()=>['西修漫画家','西修','西修／著','明石六郎作家','INApub. 2026','漫画家'].map(akey)""")
+            assert keys==['西修','西修','西修','明石六郎','ina','漫画家'],keys
+            return dict(names=names,keys=keys)
+        case('author_name_normalisation',author_names)
+
+        def joined_note(page):
+            # Author strings already joined in the catalogue and on the shelf.
+            state=page.evaluate("""()=>{
+              installReleases({through:'2099-01-01',rows:[['9784088850009','魔男のイチ',11,'西修漫画家','集英社','2026.12']]});
+              books=[...books,{...books[0],isbn:'9784088852072',vol:10,author:'西修漫画家'}];buildCache=null;
+              const g=build(books);doneKeys=new Set(['魔男のイチ|西修漫画家']);
+              return {groups:g.length,latest:latestLabel(g[0]),done:isDone(g[0]),stored:books.map(b=>b.author)};}""")
+            assert state==dict(groups=1,latest='最新11巻',done=True,stored=['西修','西修漫画家']),state
+            assert page.evaluate("async()=>{const g=build(books)[0];await toggleDone(g);return isDone(g)}") is False
+            return state
+        case('joined_author_note_groups_without_rewriting_books',joined_note,ICHI_SEED)
+
+        def newer_elsewhere(page):
+            state=check_with(page,[['9784088851013',9,'西, 修','集英社'],['9784088850009',11,'別, 名義','集英社']])
+            assert state['vols']==[[]] and '11巻が別の版（別名義）にあります' in state['text'],state
+            return state
+        case('newer_volume_in_other_edition_is_named',newer_elsewhere,ICHI_SEED)
+
+        def named_failures(page):
+            state=page.evaluate("""async()=>{catalogue.clear();const later=setTimeout;window.setTimeout=(f,ms,...a)=>later(f,Math.min(ms,5),...a);
+              books=['甲作品','乙作品','丙作品'].map((s,i)=>({...books[0],isbn:'M'+i,series:s,title:s+' 1',date:'20260'+(9-i)}));buildCache=null;
+              window.calls=[];let down=true;
+              searchSeriesAll=async name=>{calls.push(name);if(down&&name!=='甲作品')throw Error('HTTP 429');
+                const b=books.find(x=>x.series===name);return [{ak:akey(b.author),pk:'',count:1,items:[b]}];};
+              openWith('<h2>New</h2>');await checkNew(true);
+              const first=document.getElementById('cnfailed').innerText;down=false;calls.length=0;
+              document.getElementById('cnretry').onclick();
+              await new Promise(r=>{const t=setInterval(()=>{if(document.querySelector('#card .lab').textContent==='新刊'){clearInterval(t);r();}},20)});
+              return {first,retried:calls,left:document.getElementById('cnfailed').innerText};}""")
+            assert '乙作品' in state['first'] and '丙作品' in state['first'] and '甲作品' not in state['first'],state
+            assert state['retried']==['乙作品','丙作品'] and state['left']=='',state
+            return state
+        case('failed_series_are_named_and_retried_alone',named_failures)
+
+        # A 720x1280 fake camera; the stub reports only codes inside the pixels it is given.
+        CAMERA="""Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>{
+            const c=document.createElement('canvas');c.width=720;c.height=1280;const x=c.getContext('2d');
+            setInterval(()=>{x.fillStyle='#fff';x.fillRect(0,0,720,1280);
+              for(const [y,h,col] of window.bars||[]){x.fillStyle=col;x.fillRect(100,y,500,h);}},30);
+            return c.captureStream(30);}}});
+          window.codes={'#ff0000':'9784088851013','#0000ff':'1920979008002'};
+          window.BarcodeDetector=class{static async getSupportedFormats(){return ['ean_13']}
+            async detect(src){const w=src.videoWidth||src.width,h=src.videoHeight||src.height;window.seen=[w,h];
+              const c=document.createElement('canvas');c.width=w;c.height=h;const x=c.getContext('2d');x.drawImage(src,0,0,w,h);
+              const d=x.getImageData(Math.floor(w/2),0,1,h).data,out=[];
+              for(const [name,ch] of [['#0000ff',2],['#ff0000',0]]){let top=-1,n=0;
+                for(let y=0;y<h;y++){const o=ch===2?0:2;if(d[y*4+ch]>180&&d[y*4+o]<80&&d[y*4+1]<80){if(top<0)top=y;n++;}}
+                if(n>20)out.push({rawValue:codes[name],boundingBox:{y:top,height:n}});}
+              return out;}};"""
+        def scan_with(page,bars):
+            page.evaluate("""bars=>{window.bars=bars;window.added=[];
+              add=async v=>{added.push(v);return {title:v};};document.getElementById('scan').onclick();}""",bars)
+            page.wait_for_function('window.seen');page.wait_for_timeout(700)
+            return page.evaluate("()=>({added:[...new Set(added)],seen,hint:document.getElementById('hint').textContent})")
+
+        def both_rows(page):
+            state=scan_with(page,[[430,60,'#ff0000'],[520,60,'#0000ff']])   # both inside the reticle, lower listed first
+            assert state['added']==['9784088851013'] and '下段です' not in state['hint'],state
+            return state
+        case('scanner_picks_isbn_when_lower_row_is_listed_first',both_rows,init=CAMERA)
+
+        def outside_frame(page):
+            state=scan_with(page,[[900,80,'#ff0000']])
+            assert state['added']==[] and state['seen'][1]<400,state
+            return state
+        case('scanner_ignores_codes_outside_the_frame',outside_frame,init=CAMERA)
+
+        def lower_only(page):
+            state=scan_with(page,[[480,60,'#0000ff']])
+            assert state['added']==[] and 'それは下段です' in state['hint'],state
+            page.evaluate("window.bars=[]");page.wait_for_function("!document.getElementById('hint').textContent.includes('下段です')",timeout=5000)
+            return state
+        case('scanner_lower_row_hint_appears_and_clears',lower_only,init=CAMERA)
+
         browser.close()
     Path(args.output).write_text(json.dumps(reports,ensure_ascii=False,indent=2),encoding='utf-8')
     print(json.dumps([dict(name=x['name'],result=x['result']) for x in reports]))

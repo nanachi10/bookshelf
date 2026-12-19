@@ -35,6 +35,14 @@ def http_error(code, retry_after=None):
     return HTTPError("https://example.invalid/", code, "", headers, None)
 
 
+class PersonNameTest(unittest.TestCase):
+    def test_notes_are_dropped_and_generations_kept(self):
+        name = runpy.run_path(str(SCRIPT))["person_name"]
+        for raw, want in {"西, 修, 漫画家": "西修", "夏目, 漱石, 1867-1916": "夏目漱石", "saku, 漫画家": "saku",
+                          "INA, pub. 2026": "INA", "千, 宗室, 16世": "千宗室16世", "著者": "著者"}.items():
+            self.assertEqual(name(raw), want)
+
+
 class CollectorTest(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
