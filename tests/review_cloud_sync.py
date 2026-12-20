@@ -75,6 +75,9 @@ with sync_playwright() as pw:
  p_bad.locator('#cloudgo').click()
  expect(p_bad.locator('#cloudstatus')).to_contain_text('合言葉が一致しません')
  # Empty remote (404) should create live-shelf.json encrypted on first sync
+ # Open pages sync every 30s; one of them could recreate the emptied remote with its own key first.
+ for old in [*pages,p_bad]:
+  old.evaluate('()=>{cloudReady=false}');old.wait_for_function('!cloudBusy')
  db['missing']=True
  ctx_new=b.new_context(service_workers='block')
  ctx_new.route('https://api.github.com/**',api)
