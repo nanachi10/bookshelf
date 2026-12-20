@@ -59,11 +59,12 @@ class CollectorTest(unittest.TestCase):
         self.waits = []
 
     def collect(self, *responses):
-        response_iter = iter(responses)
+        # The run's time budget is spent once the given responses are used up.
+        left = list(responses)
 
         def open_page(url, timeout):
             self.requests.append(parse_qs(urlsplit(url).query))
-            value = next(response_iter)
+            value = left.pop(0)
             if isinstance(value, Exception):
                 raise value
             return io.BytesIO(value.encode())
@@ -74,7 +75,8 @@ class CollectorTest(unittest.TestCase):
             def now(cls, tz=None):
                 return cls(2026, 12, utc_day, tzinfo=tz)
 
-        with patch("urllib.request.urlopen", open_page), patch("time.sleep", self.waits.append), patch("datetime.datetime", Clock):
+        with patch("urllib.request.urlopen", open_page), patch("time.sleep", self.waits.append), patch("datetime.datetime", Clock), \
+                patch("time.monotonic", lambda: 0 if left else 10**6):
             runpy.run_path(str(self.script), run_name="__main__")
 
     def catalogue(self):
@@ -87,7 +89,7 @@ class CollectorTest(unittest.TestCase):
         self.assertIn(37, self.waits)
         self.assertEqual(self.catalogue()["rows"], [[ISBN, "訂正版", 2, "著者", "出版社", "2026-11"]])
 
-    def test_backlog_fetches_only_missing_days_and_stops_after_two(self):
+    def test_backlog_resumes_at_first_missing_day(self):
         self.collect(EMPTY, EMPTY)
         self.assertEqual(self.catalogue()["through"], "2026-11-16")
         self.assertEqual([q["from"] for q in self.requests], [["2026-11-15"], ["2026-11-16"]])
@@ -98,16 +100,39 @@ class CollectorTest(unittest.TestCase):
 
     def test_partial_day_stays_unpublished_and_resumes_from_saved_token(self):
         before = self.dest.read_bytes()
-        with self.assertRaises(HTTPError):
-            self.collect(page("途中", "next"), *[http_error(429) for _ in range(4)])
+        self.collect(page("途中", "next"), *[http_error(429) for _ in range(5)])
         self.assertEqual(self.dest.read_bytes(), before)
-        self.assertEqual(len(self.requests), 5)
-        self.assertLess(self.waits[-3], self.waits[-2])
-        self.assertLess(self.waits[-2], self.waits[-1])
+        self.assertEqual(self.waits[1:], [15, 30, 60, 120])
         self.collect(page("再取得"), EMPTY)
-        self.assertEqual(self.requests[5], {"verb": ["ListRecords"], "resumptionToken": ["next"]})
+        self.assertEqual(self.requests[6], {"verb": ["ListRecords"], "resumptionToken": ["next"]})
         self.assertEqual(self.catalogue()["rows"][0][1], "再取得")
         self.assertFalse(self.state.exists())
+
+    def test_whole_backlog_is_caught_up_in_one_run(self):
+        self.collect(*[EMPTY] * 17)
+        self.assertEqual(self.catalogue()["through"], "2026-12-01")
+        self.assertEqual(self.requests[-1]["from"], ["2026-12-01"])
+
+    def test_many_rejections_do_not_end_a_run_with_time_left(self):
+        self.collect(*[http_error(429) for _ in range(6)], page("届いた本"), EMPTY)
+        self.assertEqual(self.catalogue()["through"], "2026-11-16")
+        self.assertEqual(max(self.waits), 120)
+
+    def test_rejections_slow_the_following_pages_down(self):
+        self.collect(page("一", "a"), http_error(429), page("二", "b"), page("三", "c"), page("四"))
+        gaps = [w for w in self.waits if w != 15]
+        self.assertEqual(gaps[0], 5)
+        self.assertGreater(gaps[1], 5)
+        self.assertLess(gaps[2], gaps[1])
+
+    def test_run_without_any_page_is_reported_as_failure(self):
+        with self.assertRaisesRegex(TimeoutError, "no page"):
+            self.collect(*[http_error(429) for _ in range(5)])
+
+    def test_caught_up_catalogue_is_not_fetched_again_the_same_day(self):
+        self.dest.write_text('{"through":"2026-12-01","rows":[]}', encoding="utf8")
+        self.collect(EMPTY)
+        self.assertEqual(self.requests, [])
 
     def test_expired_cached_token_restarts_only_unfinished_day(self):
         with self.assertRaises(HTTPError):
@@ -151,9 +176,7 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
 
     def test_job_time_budget_saves_the_page_for_another_run(self):
-        with patch("time.monotonic", side_effect=[0, 0, 1000]):
-            with self.assertRaisesRegex(TimeoutError, "time budget"):
-                self.collect(page("途中", "unfinished"))
+        self.collect(page("途中", "unfinished"))
         self.assertTrue(self.state.exists())
         self.collect(page("完了"), EMPTY)
         self.assertEqual(self.requests[1]["resumptionToken"], ["unfinished"])

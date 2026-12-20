@@ -3,6 +3,7 @@ import datetime as dt
 from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import IncompleteRead
+import itertools
 import json
 from pathlib import Path
 import re
@@ -18,17 +19,41 @@ from xml.parsers.expat import errors
 CATALOGUE = Path(__file__).resolve().parents[1] / 'releases.json'
 DAY = dt.timedelta(days=1)
 PAGE_GAP = 5
-RUN_SECONDS = 15 * 60
-MAX_RETRIES = 3
-MAX_WAIT_SECONDS = 120
+MAX_GAP = 30
+# A usual day is ~4,000 records (21 pages); NDL rejects many requests, so a day takes 8-25 minutes.
+RUN_SECONDS = 45 * 60
+MAX_BACKOFF = 120
 TRUNCATED_XML = {errors.codes[value] for value in (
     errors.XML_ERROR_NO_ELEMENTS, errors.XML_ERROR_UNCLOSED_TOKEN,
     errors.XML_ERROR_PARTIAL_CHAR, errors.XML_ERROR_UNCLOSED_CDATA_SECTION,
 )}
 
 
+class OutOfTime(TimeoutError):
+    """The run's time budget is spent; the checkpoint continues in the next run."""
+
+
+class Pace:
+    """Gap between pages: wider after each rejection, easing back while NDL answers."""
+    gap = PAGE_GAP
+    pages = 0
+
+    @classmethod
+    def rejected(cls):
+        cls.gap = min(MAX_GAP, cls.gap * 2)
+
+    @classmethod
+    def answered(cls):
+        cls.pages += 1
+
+    @classmethod
+    def rest(cls):
+        time.sleep(cls.gap)
+        cls.gap = max(PAGE_GAP, cls.gap - 1)
+
+
 def retry_delay(header, attempt):
-    backoff = 15 * 2 ** attempt
+    backoff = min(MAX_BACKOFF, 15 * 2 ** attempt)
     if header:
         value = header.strip()
         if value.isascii() and value.isdecimal():
@@ -44,13 +69,15 @@ def retry_delay(header, attempt):
 
 def read_page(params, deadline):
     url = 'https://ndlsearch.ndl.go.jp/api/oaipmh?' + urllib.parse.urlencode(params)
-    for attempt in range(MAX_RETRIES + 1):
+    for attempt in itertools.count():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError('collector time budget reached')
+            raise OutOfTime('collector time budget reached')
         try:
             with urllib.request.urlopen(url, timeout=min(90, remaining)) as response:
-                return ET.parse(response)
+                doc = ET.parse(response)
+                Pace.answered()
+                return doc
         except (urllib.error.URLError, TimeoutError, IncompleteRead, ET.ParseError) as err:
             header = None
             if isinstance(err, urllib.error.HTTPError):
@@ -58,6 +85,7 @@ def read_page(params, deadline):
                 if err.code != 429:
                     raise
                 header = err.headers.get('Retry-After')
+                Pace.rejected()
                 reason = f"HTTP 429 (Retry-After={header!r})"
             elif isinstance(err, IncompleteRead) or (isinstance(err, ET.ParseError) and err.code in TRUNCATED_XML):
                 reason = 'incomplete XML response'
@@ -66,9 +94,11 @@ def read_page(params, deadline):
             else:
                 raise
             delay = retry_delay(header, attempt)
-            if attempt == MAX_RETRIES or delay > MAX_WAIT_SECONDS or delay >= deadline - time.monotonic():
+            if delay >= deadline - time.monotonic():
                 print(f'NDL {reason}; deferring this page.', flush=True)
-                raise
+                if header:
+                    raise       # the caller records how long NDL asked us to stay away
+                raise OutOfTime('collector time budget reached') from err
             print(f'NDL {reason}; retrying the same page in {delay:g}s.', flush=True)
             time.sleep(delay)
 
@@ -179,7 +209,7 @@ def collect_day(day, checkpoint, base_hash, deadline, saved):
                 token, resumed = None, False
                 pending.clear()
                 seen.clear()
-                time.sleep(PAGE_GAP)
+                Pace.rest()
                 continue
             raise ValueError(f"{err.get('code')}: {err.text}")
         if doc.find('{*}ListRecords') is None:
@@ -193,7 +223,7 @@ def collect_day(day, checkpoint, base_hash, deadline, saved):
             raise ValueError('repeated resumption token')
         seen.add(token)
         save_progress(checkpoint, base_hash, day, token, pending.values())
-        time.sleep(PAGE_GAP)
+        Pace.rest()
 
 
 def collect(dest):
@@ -214,7 +244,10 @@ def collect(dest):
         first = yesterday - 6 * DAY
         if saved:
             first = min(first, dt.date.fromisoformat(saved['day']))
-    last = min(yesterday, first + DAY)
+    last = yesterday
+    if old.get('through', '') >= yesterday.isoformat():
+        print('Already caught up; nothing to collect.', flush=True)
+        return
     day = first
     if saved:
         resumed_day = dt.date.fromisoformat(saved['day'])
@@ -224,9 +257,16 @@ def collect(dest):
             day = resumed_day
         else:
             saved = {}
-    while day <= last:
+    while day <= last and deadline > time.monotonic():
         print(f'Collecting NDL updates for {day}.', flush=True)
-        update = collect_day(day, checkpoint, base, deadline, saved)
+        try:
+            update = collect_day(day, checkpoint, base, deadline, saved)
+        except OutOfTime as err:
+            # Normal for a long day: the finished pages are kept. Only a run that got nothing is a failure.
+            if not Pace.pages:
+                raise TimeoutError('NDL returned no page during the whole run') from err
+            print(f'Time is up after {Pace.pages} pages; {day} continues in the next run.', flush=True)
+            return
         rows.update(update)
         save_json(dest, dict(through=day.isoformat(), rows=sorted(rows.values())))
         checkpoint.unlink(missing_ok=True)
@@ -235,7 +275,7 @@ def collect(dest):
         if day <= last:
             saved = {}
             base = file_hash(dest)
-            time.sleep(PAGE_GAP)
+            Pace.rest()
 
 
 if __name__ == '__main__':
