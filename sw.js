@@ -7,7 +7,7 @@
    2. 書誌API（国会図書館・openBD）の応答は絶対にキャッシュしない。
       固定化すると新刊が出てこなくなり、抜け巻検出そのものが嘘になる。 */
 
-const V = 'bookshelf-v11';
+const V = 'bookshelf-v12';
 const SHELL = ['./', './index.html', './manifest.json', './cloud-shelf-v1.js?v=11', './icon-192.png', './icon-512.png'];
 
 const NEVER = [/ndlsearch\.ndl\.go\.jp/, /api\.openbd\.jp/, /api\.github\.com/]; // 触らない
@@ -21,7 +21,7 @@ self.addEventListener('install', e => {
   e.waitUntil(
     caches.open(V)
       .then(c => c.addAll(SHELL))
-      .catch(() => {})            // 1つ落ちても初期化は続ける
+      // 必須shellの失敗はinstallへ伝え、旧SWとcacheを保持する。
       .then(() => self.skipWaiting())
   );
 });
